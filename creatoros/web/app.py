@@ -58,6 +58,7 @@ from .schemas import (
     SeriesDeleteResponse,
     SeriesRenameRequest,
     SeriesView,
+    SeriesPreviewView,
     SeriesCreateRequest,
     SeriesWriteResponse,
     TopicEditRequest,
@@ -162,7 +163,7 @@ def create_app(
     publishing = PublicationService(db, runs, artifacts, publication_client or XhsMcpClient())
     feedback = FeedbackService(db, publishing)
     queries = StudioQueryService(db, artifacts=artifacts)
-    executor = run_executor or ManagedRunExecutor(runs)
+    executor = run_executor or ManagedRunExecutor(runs, on_validated=artifacts.schedule_cover_preview)
     db_file = db.engine.url.database
     session_root = (Path(db_file).resolve().parent / (Path(db_file).stem + "-agent-sessions")
                     if db_file and db_file != ":memory:" else runs.output_root / ".agent-sessions")
@@ -448,9 +449,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="Series 不存在。")
         return result
 
-    @app.get("/api/series", response_model=list[SeriesView])
-    def list_series(archived: bool = False) -> list[SeriesView]:
-        return queries.list_series(archived=archived)
+    @app.get("/api/series", response_model=list[SeriesPreviewView | SeriesView])
+    def list_series(archived: bool = False, preview: bool = False) -> list[SeriesView]:
+        return queries.list_series(archived=archived, preview=preview)
 
     @app.delete("/api/series/{series_id}", response_model=SeriesDeleteResponse)
     def delete_series(series_id: str, payload: SeriesDeleteRequest, request: Request) -> SeriesDeleteResponse:

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { Plus, Settings2 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -7,16 +7,16 @@ import type { ProducerSkillItem, SeriesView, TopicView, SkillLibraryView } from 
 import type { RemovalStatus } from "../../api/workspaceLifecycle";
 import { TopicLibrary } from "../../components/TopicLibrary";
 import { SkillReferenceButton } from "../../components/SkillReferenceButton";
-import { SeriesSkillPool } from "../../components/SkillLibrary";
 import { WorkspaceDialog } from "../../components/WorkspaceDialog";
 import { refreshWorkspace } from "../workspace/workspaceData";
 import { WorkspaceRemoval } from "../workspace/WorkspaceRemoval";
 import { operationKey, operationView, startSeriesOperation } from "./operationState";
 
-export function SeriesWorkspace({ series, accounts, skills, onInspectSkill, onDiscuss }: {
+const SeriesSkillPool = lazy(() => import("../../components/SkillLibrary").then(module => ({ default: module.SeriesSkillPool })));
+
+export function SeriesWorkspace({ series, accounts, onInspectSkill, onDiscuss }: {
   series: SeriesView;
   accounts: { id: string; name: string }[];
-  skills: ProducerSkillItem[];
   onInspectSkill: (skill: ProducerSkillItem) => void;
   onDiscuss?: (title: string, topic?: TopicView) => void;
 }) {
@@ -50,7 +50,12 @@ export function SeriesWorkspace({ series, accounts, skills, onInspectSkill, onDi
   const deletePending = deleteState.pending;
   const deleteError = deleteState.error instanceof Error ? deleteState.error.message : null;
   const [topicTitle, setTopicTitle] = useState("");
-  const skillPool = useQuery({ queryKey: ["series-skills", series.id], queryFn: () => request<SkillLibraryView>(`/api/series/${encodeURIComponent(series.id)}/skills`), enabled: !!series.creator_id, retry: false });
+  const skillPool = useQuery({
+    queryKey: ["series-skill-summary", series.id, series.creator_id],
+    queryFn: ({ signal }) => request<SkillLibraryView>(`/api/series/${encodeURIComponent(series.id)}/skills?summary=true`, { signal }),
+    enabled: !!series.creator_id,
+    retry: false,
+  });
   const poolItems = skillPool.data?.items ?? [];
   const [addOpen, setAddOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -101,7 +106,8 @@ export function SeriesWorkspace({ series, accounts, skills, onInspectSkill, onDi
   const heading = <div className="workspace-title-group">
         <h1>{series.name}</h1>
         <div className="workspace-bound-skills" aria-label="栏目绑定的 Skills">
-          {!poolItems.length && <button type="button" className="text-link" onClick={() => setSettingsOpen(true)}>设置栏目 Skill</button>}
+          {!poolItems.length && (!series.creator_id || skillPool.isSuccess) && <button type="button" className="text-link" onClick={() => setSettingsOpen(true)}>设置栏目 Skill</button>}
+          {series.creator_id && skillPool.isError && <button type="button" className="text-link" onClick={() => void skillPool.refetch()}>重新读取栏目 Skill</button>}
           {poolItems.length > 0 && <div>{poolItems.map((bound, index) => <span key={bound.id}>
             {index > 0 && <span aria-hidden="true"> · </span>}
             <SkillReferenceButton id={bound.id} known={bound} fallback={bound.display_name ?? bound.name} onInspect={onInspectSkill} creatorId={series.creator_id} />
@@ -141,7 +147,9 @@ export function SeriesWorkspace({ series, accounts, skills, onInspectSkill, onDi
       </div>
       {assignPending && <p role="status" className="series-settings-note">正在调整归属…</p>}
       {assignError && <p className="form-error" role="alert">{assignError}</p>}
-      {series.creator_id && <SeriesSkillPool key={`${series.id}:${series.creator_id}`} seriesId={series.id} creatorId={series.creator_id} />}
+      {series.creator_id && <Suspense fallback={<p role="status">正在读取栏目常用 Skill…</p>}>
+        <SeriesSkillPool key={`${series.id}:${series.creator_id}`} seriesId={series.id} creatorId={series.creator_id} />
+      </Suspense>}
       <div className="series-settings-danger">
         <button type="button" ref={removeTrigger} className="button button-quiet workspace-delete-series" aria-expanded={removalOpen}
           disabled={deletePending || assignPending || removalOpen} onClick={() => { remove.reset(); setRemovalOpen(true); }}>删除或移出栏目</button>
@@ -169,9 +177,9 @@ export function SeriesWorkspace({ series, accounts, skills, onInspectSkill, onDi
   </>;
   return <section className="series-content-section">
     <TopicLibrary seriesId={series.id} startButton={startButton} onDiscuss={onDiscuss}
-      series={series} skills={skills}
+      series={series}
       heading={heading} headerActions={headerActions} headerPanels={headerPanels}
       productionEnabled={series.is_active && !!series.creator_id}
-      batchProductionEnabled={!!skillPool.data?.defaults.image.length && skillPool.data.defaults.image.every(item => poolItems.some(skill => skill.id === item.skill_id))} />
+      batchProductionEnabled={skillPool.isSuccess && !!skillPool.data.defaults.image.length && skillPool.data.defaults.image.every(item => poolItems.some(skill => skill.id === item.skill_id))} />
   </section>;
 }

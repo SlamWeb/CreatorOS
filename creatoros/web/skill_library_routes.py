@@ -60,8 +60,8 @@ def create_skill_library_router(service):
         return respond(lambda: service.remove(creator_id, skill_id, expected_version))
 
     @router.get("/series/{series_id}/skills")
-    def get_series_skills(series_id: str):
-        return respond(lambda: service.get_series(series_id))
+    def get_series_skills(series_id: str, summary: bool = False):
+        return respond(lambda: service.get_series(series_id, summary=summary))
 
     @router.put("/series/{series_id}/skills")
     def set_series_skills(series_id: str, payload: SeriesSkillsRequest):

@@ -121,7 +121,7 @@ export const studioApi = {
     }
     return result as { items: CreatorDirectoryItem[] };
   },
-  creator: (id: string) => request<CreatorView>(`/api/creators/${encodeURIComponent(id)}`),
+  creator: (id: string, signal?: AbortSignal) => request<CreatorView>(`/api/creators/${encodeURIComponent(id)}`, { signal }),
   creatorTasks: (id: string, seriesId?: string) => {
     const query = new URLSearchParams();
     if (seriesId) query.set("series_id", seriesId);
@@ -162,6 +162,7 @@ export const studioApi = {
   addPublicationMetrics: (id: string, input: { request_id: string; views?: number; likes?: number; favorites?: number; comments?: number; shares?: number }) => request<RunDetail>(`/api/runs/${encodeURIComponent(id)}/publication/metrics`, { method: "POST", body: JSON.stringify(input) }),
   events: (id: string, after = 0) => request<{ items: RunEventView[]; next_after_id: number }>(`/api/runs/${encodeURIComponent(id)}/events?after_id=${after}`),
   seriesAll: () => request<SeriesView[]>("/api/series"),
+  workspaceSeries: (signal?: AbortSignal) => request<SeriesView[]>("/api/series?preview=true", { signal }),
   producerSkills: () => request<{ items: ProducerSkillItem[] }>("/api/producer-skills"),
   productionTaskSkills: () => request<{ items: ProducerSkillItem[] }>("/api/producer-skills?include_versions=true"),
   producerSkillVersions: (id: string, signal?: AbortSignal, creatorId?: string) => request<SkillVersionHistory>(

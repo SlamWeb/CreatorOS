@@ -137,6 +137,9 @@ def main():
             assert "review-1" not in {item["id"] for item in client.get(f"/api/series/{series_id}/topics").json()["items"]}
             assert "review-1" not in {item["id"] for item in client.get(library_url).json()["items"]}
             assert next(item for item in client.get("/api/series").json() if item["id"] == series_id)["topic_count"] == 0
+            assert client.get(library_url, params={"preview": "true"}).json()["items"] == []
+            series_preview = next(item for item in client.get("/api/series?preview=true").json() if item["id"] == series_id)
+            assert "preview_url" not in series_preview
             history_after_remove = client.get(f"/api/runs/{history_run.id}").json()
             assert history_after_remove["allowed_actions"] == ["view"]
             listed_history = next(item for item in client.get("/api/runs").json()["items"]

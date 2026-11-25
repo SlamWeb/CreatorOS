@@ -2,20 +2,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+from functools import cache
 from io import BytesIO
 from pathlib import Path
+from threading import BoundedSemaphore, Thread
 from urllib.parse import urlsplit
 
 from PIL import Image
 
 from creatoros.content import SocialContentPack
+from creatoros.content.models import MANIFEST_FILENAME
 from creatoros.runs import ContentRunError
 from creatoros.delivery import validate_artifact
-from creatoros.runs.models import ContentRunInput
+from creatoros.runs.models import ContentRunInput, RunExecutionResult
 from creatoros.storage import ContentAttempt, ContentRevision, ContentRun
 from sqlalchemy import select
 
+from .card_previews import CardPreviewCache, PreviewWidth
 from .schemas import CardView, PartialCardView, PublishCopyView, SourceView, VideoView
+
+
+_COVER_WARMUP_SLOT = BoundedSemaphore(1)
 
 
 class StudioArtifacts:
@@ -24,6 +31,7 @@ class StudioArtifacts:
     def __init__(self, database, output_root: Path):
         self.database = database
         self.output_root = output_root.resolve()
+        self.previews = CardPreviewCache(self.output_root)
 
     def locate(self, run_id: str, revision_id: str):
         with self.database.session() as session:
@@ -227,6 +235,74 @@ class StudioArtifacts:
             raise
         except (OSError, ValueError, Image.DecompressionBombError) as error:
             raise ContentRunError("图片不可读取，请检查文件或提出返工。", code="artifact_unavailable") from error
+
+    def preview_image(self, run_id: str, revision_id: str, order: int, *, digest: str,
+                      checksum: str, width: PreviewWidth) -> bytes:
+        try:
+            root, recorded_digest, data, saved_validation = self.locate(run_id, revision_id)
+            if digest != recorded_digest:
+                raise ContentRunError("图片版本已变化，请重新检查。", code="artifact_changed")
+            if data.execution_spec and data.execution_spec.kind == "video":
+                raise ContentRunError("图片不存在。", status_code=404, code="not_found")
+            if not isinstance(saved_validation, dict) or saved_validation.get("artifact_digest") not in (None, digest):
+                raise ValueError("已保存的验收摘要与当前产物版本不一致。")
+            images = saved_validation.get("images") or []
+            if not isinstance(images, list) or not all(isinstance(image, dict) for image in images):
+                raise ValueError("已保存的图片验收信息有误。")
+            saved = next((image for image in images if type(image.get("order")) is int and image["order"] == order), {})
+            if images and not saved:
+                raise ContentRunError("图片不存在。", status_code=404, code="not_found")
+            if saved.get("sha256") is not None and saved["sha256"] != checksum:
+                raise ContentRunError("图片校验和与该版本不匹配。", code="artifact_changed")
+            path = saved.get("path")
+            if not isinstance(path, str) or not path:
+                card = next((card for card in self.pack(root, data).cards if card.order == order), None)
+                if card is None:
+                    raise ContentRunError("图片不存在。", status_code=404, code="not_found")
+                path = card.image_path
+            manifest = (root / MANIFEST_FILENAME).resolve()
+            source = (root / path).resolve()
+            if any(not file.is_relative_to(root) or not file.is_file() for file in (manifest, source)):
+                raise ValueError("产物文件已丢失或越过产物目录。")
+            # A cache entry is scoped to this exact card and its recorded pack digest.
+            # The original reader verifies its bytes on miss, including legacy pack digests.
+            return self.previews.get(run_id, revision_id, order, digest, checksum, width,
+                                     lambda: self.image(run_id, revision_id, order, digest=digest, checksum=checksum)[0])
+        except ContentRunError:
+            raise
+        except (OSError, ValueError, RuntimeError, SyntaxError, Image.DecompressionBombError) as error:
+            raise ContentRunError("图片预览不可读取，请检查文件或提出返工。", code="artifact_unavailable") from error
+
+    def schedule_cover_preview(self, result: RunExecutionResult) -> None:
+        if not (Path(result.artifact_directory) / MANIFEST_FILENAME).is_file():
+            return
+        if not _COVER_WARMUP_SLOT.acquire(blocking=False):
+            return
+        try:
+            Thread(target=self._warm_cover_preview, args=(result,), daemon=True, name="creatoros-card-preview").start()
+        except BaseException:
+            _COVER_WARMUP_SLOT.release()
+            raise
+
+    def _warm_cover_preview(self, result: RunExecutionResult) -> None:
+        try:
+            _root, digest, _data, validation = self.locate(result.run_id, result.revision_id)
+            images = validation.get("images") or []
+            if digest != result.artifact_digest or not images or not images[0].get("sha256"):
+                return
+            order, checksum = images[0]["order"], images[0]["sha256"]
+
+            @cache
+            def read_original() -> bytes:
+                return self.image(result.run_id, result.revision_id, order, digest=digest, checksum=checksum)[0]
+
+            for width in ("96", "480"):
+                self.previews.get(result.run_id, result.revision_id, order, digest, checksum, width, read_original)
+        except (OSError, ValueError, RuntimeError):
+            # The first preview request can retry independently of the production result.
+            pass
+        finally:
+            _COVER_WARMUP_SLOT.release()
 
     def partial_cards(self, run_id: str) -> list[PartialCardView]:
         """Project only checksummed pages from the active Revision's latest Attempt."""

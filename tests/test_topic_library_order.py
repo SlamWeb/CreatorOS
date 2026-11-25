@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import httpx
 from sqlalchemy import event
@@ -13,6 +14,7 @@ from creatoros.storage import ContentRepository, Database, upgrade_database
 from creatoros.storage.models import Topic, TopicSource, ContentRun, ContentRunStatus
 from creatoros.web import create_app
 from creatoros.web.queries import StudioQueryService
+from creatoros.web.topic_mutations import topic_view
 from tests.agent_studio_support import serve
 from tests.smoke_topic_research import seed_batch
 
@@ -51,7 +53,8 @@ class TopicLibraryOrderTests(unittest.TestCase):
         _write(cls.service._path(batch["id"]), batch)
         cls.pending_ids = sorted(cls.service.topic_id(batch["id"], candidate["id"])
                                  for candidate in batch["candidates"])
-        cls.server = serve(create_app(database=cls.db, topic_research_service=cls.service))
+        cls.server = serve(create_app(database=cls.db, topic_research_service=cls.service,
+                                      defer_background_start=True))
         cls.client = httpx.Client(base_url=cls.server.__enter__(), timeout=20, trust_env=False)
         cls.before = cls.database_rows()
         cls.batch_before = cls.service._path(batch["id"]).read_bytes()
@@ -103,6 +106,18 @@ class TopicLibraryOrderTests(unittest.TestCase):
         self.assertEqual(pending["page"]["total"], 2)
         self.assertEqual(self.get(order="recent", offset=100)["items"], [])
 
+    def test_preview_paginates_before_hydrating_topics_and_skips_full_research_snapshot(self):
+        for order, state in (("created", "all"), ("recent", "queued"), ("queue", "pending"),
+                             ("recent", "unproduced"), ("created", "produced")):
+            with self.subTest(order=order, state=state):
+                params = {"order": order, "state": state, "offset": 1, "limit": 3}
+                legacy = self.get(**params)
+                with patch.object(self.service, "snapshot", side_effect=AssertionError("full research snapshot")), \
+                        patch("creatoros.web.queries.topic_view", wraps=topic_view) as hydrate:
+                    preview = self.get(preview="true", **params)
+                self.assertEqual(preview, legacy)
+                self.assertEqual(hydrate.call_count, sum(row["selection_state"] == "queued" for row in preview["items"]))
+
     def test_created_sort_keeps_old_produced_topic_in_place_across_pages(self):
         first, second = self.get(order="created"), self.get(order="created", offset=20)
         self.assertEqual([row["id"] for row in first["items"] + second["items"]],
@@ -131,6 +146,22 @@ class TopicLibraryOrderTests(unittest.TestCase):
             event.remove(self.db.engine, "before_cursor_execute", observe)
         self.assertEqual(len(values), 27)
         self.assertEqual(len(statements), 2)
+
+    def test_series_browsing_projects_task_counts_and_card_metadata_once(self):
+        statements = []
+
+        def observe(_connection, _cursor, statement, _parameters, _context, _many):
+            statements.append(" ".join(statement.upper().split()))
+
+        event.listen(self.db.engine, "before_cursor_execute", observe)
+        try:
+            response = self.client.get("/api/series?preview=true")
+        finally:
+            event.remove(self.db.engine, "before_cursor_execute", observe)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()[0]["topic_count"], 27)
+        self.assertEqual(sum("FROM PRODUCTION_TASKS" in sql for sql in statements), 1)
+        self.assertEqual(sum(" AS FIRST_CARD" in sql and "JOIN CONTENT_REVISIONS" in sql for sql in statements), 1)
 
     def test_creation_projection_is_one_batched_read(self):
         statements = []

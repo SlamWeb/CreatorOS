@@ -71,6 +71,8 @@ with TemporaryDirectory() as temporary:
         assert client.get("/api/creators/creator-b", headers=scoped).status_code == 403
         assert client.get("/api/series/series-a/topics", headers=scoped).status_code == 200
         assert client.get("/api/series/series-b/topic-library", headers=scoped).status_code == 403
+        assert client.get("/api/series/series-a/topic-library?preview=true", headers=scoped).status_code == 200
+        assert client.get("/api/series/series-b/topic-library?preview=true", headers=scoped).status_code == 403
         assert client.get("/api/topics/topic-a", headers=scoped).status_code == 200
         assert client.get("/api/topics/topic-b", headers=scoped).status_code == 403
 

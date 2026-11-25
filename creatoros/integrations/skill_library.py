@@ -142,13 +142,14 @@ class SkillLibraryService:
         except (LookupError, ValueError, OSError, KeyError):
             return False
 
-    def _items(self, ids, creator_id):
+    def _items(self, ids, creator_id, *, summary=False):
         result, seen = [], set()
+        describe = self.catalog.summary if summary else self.describe
         for skill_id in ids:
             if not self.can_use(creator_id, skill_id):
                 continue
             try:
-                item = self.describe(skill_id)
+                item = describe(skill_id)
             except (ValueError, OSError, KeyError):
                 item = {"id": skill_id, "name": skill_id, "family_id": skill_id, "available": False,
                         "outputs": [], "local_error": "本地 Skill 缺失或元数据无效。"}
@@ -255,7 +256,7 @@ class SkillLibraryService:
                     raise SkillLibraryConflict("账号 Skill 库已变化，请刷新。")
         return self.get_creator(creator_id)
 
-    def get_series(self, series_id):
+    def get_series(self, series_id, *, summary=False):
         with self.db.session() as session:
             series = self._series(session, series_id)
             row = session.get(SeriesSkillRef, series_id)
@@ -265,9 +266,9 @@ class SkillLibraryService:
                 *([{"skill_id": series.mind_skill_id, "role": "supporting"}] if series.mind_skill_id else [])
             ] if self._bindings(series) else []), "video": []}
             creator_id, version = series.creator_id, row.version if row else 0
-        items = self._items(ids, creator_id)
+        items = self._items(ids, creator_id, summary=summary)
         families = {item["family_id"] for item in items}
-        versions = [item for item in self.available(creator_id) if item["family_id"] in families]
+        versions = [] if summary else [item for item in self.available(creator_id) if item["family_id"] in families]
         return {"series_id": series_id, "creator_id": creator_id, "items": items, "available_versions": versions,
                 "version": version, "defaults": defaults}
 

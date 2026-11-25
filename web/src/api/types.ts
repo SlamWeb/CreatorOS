@@ -14,6 +14,7 @@ export interface SeriesView {
   topic_count: number;
   available_topic_count: number;
   latest_run_status: string | null;
+  preview_url?: string | null;
 }
 
 export interface CreatorView {
@@ -95,6 +96,9 @@ export interface TopicView {
   production_queue_position?: number | null;
   available_actions: string[];
   cover_url?: string | null;
+  preview_url?: string | null;
+  preview_width?: number | null;
+  preview_height?: number | null;
   card_count?: number | null;
   production_state?: "unproduced" | "produced";
   skill_usage?: TopicSkillUsage;

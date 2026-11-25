@@ -1,4 +1,5 @@
 from typing import Annotated
+import hashlib
 from io import BytesIO
 from pathlib import Path as FilePath
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -11,6 +12,7 @@ from PIL import Image
 from creatoros.runs import ContentRunError
 from creatoros.runs.artifacts import validate_artifact
 from creatoros.storage import ContentRun, ContentRunStatus
+from .card_previews import PreviewWidth
 from .events import StudioEvents
 from .schemas import (
     EventBatch, ManualPublicationRequest, PublicationMetricRequest,
@@ -36,6 +38,20 @@ def review_routes(runs, queries, artifacts, publications) -> APIRouter:
               checksum: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")]):
         raw, mime = artifacts.image(run_id, revision_id, order, digest=digest, checksum=checksum)
         return Response(raw, media_type=mime, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    @router.get("/{run_id}/revisions/{revision_id}/cards/{order}/preview")
+    def image_preview(run_id: str, revision_id: str, order: Annotated[int, Path(ge=1)],
+                      digest: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")],
+                      checksum: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")],
+                      width: PreviewWidth,
+                      if_none_match: Annotated[str | None, Header()] = None):
+        raw = artifacts.preview_image(run_id, revision_id, order, digest=digest, checksum=checksum, width=width)
+        etag = f'"{hashlib.sha256(raw).hexdigest()}"'
+        headers = {"Cache-Control": "private, no-cache", "ETag": etag, "X-Content-Type-Options": "nosniff",
+                   "Vary": "X-CreatorOS-Agent-Session"}
+        if if_none_match and any(tag.strip().removeprefix("W/") in {etag, "*"} for tag in if_none_match.split(",")):
+            return Response(status_code=304, headers=headers)
+        return Response(raw, media_type="image/webp", headers=headers)
 
     @router.get("/{run_id}/partial-cards/{order}")
     def partial_image(run_id: str, order: Annotated[int, Path(ge=1)],

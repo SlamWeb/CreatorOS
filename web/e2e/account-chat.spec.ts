@@ -33,7 +33,7 @@ test("a page chunk failure keeps the account chat and lets the user reload", asy
   await expect(draft).toHaveValue("页面失败后请保留这段草稿");
   await page.unrouteAll({ behavior: "wait" });
   await page.getByRole("button", { name: "重新加载页面", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Skill 库", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Skill Libraries", exact: true })).toBeVisible();
   await expect(page.locator(".account-chat-panel")).toBeVisible();
   await expect(page.locator(".account-chat-panel").getByRole("textbox", { name: "给 Agent 的消息" }))
     .toHaveValue("页面失败后请保留这段草稿");
@@ -129,7 +129,7 @@ test("a cached account deleted in another session becomes unavailable without cl
   const panel = page.locator(".account-chat-panel");
   await expect(panel.getByRole("heading", { name: account.display_name, exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Skill", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Skill 库", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Skill Libraries", exact: true })).toBeVisible();
   const deleted = await request.post(`/api/creators/${account.id}/delete`, { data: {} });
   expect(deleted.ok(), await deleted.text()).toBeTruthy();
   await page.clock.fastForward(6000);
@@ -144,7 +144,7 @@ test("a cached account deleted in another session becomes unavailable without cl
   await expect(launcher).toBeDisabled();
 });
 
-test("a failed refresh of cached account details reports the error and disables reopening until retry", async ({ page, request }) => {
+test("a failed refresh of the cached account directory disables reopening until retry", async ({ page, request }) => {
   const account = await createCreator(request, `账号刷新故障-${crypto.randomUUID().slice(0, 6)}`);
   await page.clock.install();
   await page.goto(`/workspace?creator=${account.id}`);
@@ -152,15 +152,15 @@ test("a failed refresh of cached account details reports the error and disables 
   const launcher = page.getByRole("button", { name: "打开账号对话", exact: true });
   await expect(launcher).toBeEnabled();
   await page.getByRole("link", { name: "Skill", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Skill 库", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Skill Libraries", exact: true })).toBeVisible();
   let attempts = 0;
-  await page.route(`**/api/creators/${account.id}`, route => {
+  await page.route("**/api/creator-directory", route => {
     attempts++;
-    return attempts === 1 ? route.fulfill({ status: 503, json: { detail: "受控账号详情故障" } }) : route.continue();
+    return attempts === 1 ? route.fulfill({ status: 503, json: { detail: "受控账号目录故障" } }) : route.continue();
   });
   await page.clock.fastForward(6000);
   await page.goBack();
-  await expect(page.getByRole("alert")).toContainText("读取当前账号失败");
+  await expect(page.getByRole("alert")).toContainText("受控账号目录故障");
   await expect(page.getByText("账号不存在，请从账号切换中重新选择。", { exact: true })).toHaveCount(0);
   await expect(launcher).toBeDisabled();
   await page.getByRole("button", { name: "重新连接", exact: true }).click();
@@ -169,14 +169,18 @@ test("a failed refresh of cached account details reports the error and disables 
   await expect(launcher).toHaveAttribute("title", `与 ${account.display_name} 对话`);
 });
 
-test("the default account is verified before enabling its conversation", async ({ page, request }) => {
+test("the directory verifies the default account before enabling its conversation", async ({ page, request }) => {
   await createCreator(request, `默认账号验证-${crypto.randomUUID().slice(0, 6)}`);
   const directory = await request.get("/api/creator-directory").then(response => response.json());
   const account = directory.items[0] as { id: string; display_name: string };
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   let requested = false;
-  await page.route(`**/api/creators/${account.id}`, async route => {
+  const detailReads: string[] = [];
+  page.on("request", event => {
+    if (new URL(event.url()).pathname === `/api/creators/${account.id}`) detailReads.push(event.url());
+  });
+  await page.route("**/api/creator-directory", async route => {
     requested = true;
     await gate;
     try { await route.continue(); } catch { /* navigation can cancel the request */ }
@@ -190,43 +194,35 @@ test("the default account is verified before enabling its conversation", async (
     await expect(page.getByRole("button", { name: "切换账号", exact: true })).toContainText(account.display_name);
     await expect(launcher).toHaveAttribute("title", `与 ${account.display_name} 对话`);
     await expect(launcher).toBeEnabled();
+    expect(detailReads).toEqual([]);
   } finally { release(); }
 });
 
-test("a default account deleted before its real detail read does not become a valid account", async ({ page, request }) => {
+test("a default account deleted before the directory is read cannot scope the workspace", async ({ page, request }) => {
   const account = await createCreator(request, `默认账号已删除-${crypto.randomUUID().slice(0, 6)}`);
   const other = await createCreator(request, `待选择的账号-${crypto.randomUUID().slice(0, 6)}`);
-  // Select the newly created real account as the default, independently of
-  // other accounts left by this shared isolated browser suite.
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let requested = false;
   await page.route("**/api/creator-directory", async route => {
+    requested = true;
+    await gate;
     const response = await route.fetch();
     const body = await response.json();
     body.items = [account.id, other.id].map(id => body.items.find((item: { id: string }) => item.id === id)).filter(Boolean);
     await route.fulfill({ response, json: body });
   });
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  let requested = false;
-  await page.route(`**/api/creators/${account.id}`, async route => {
-    requested = true;
-    await gate;
-    try { await route.continue(); } catch { /* navigation can cancel the request */ }
-  });
   try {
     await page.goto("/workspace");
     await expect.poll(() => requested).toBe(true);
+    const launcher = page.getByRole("button", { name: "打开账号对话", exact: true });
+    await expect(launcher).toBeDisabled();
     const deleted = await request.post(`/api/creators/${account.id}/delete`, { data: {} });
     expect(deleted.ok(), await deleted.text()).toBeTruthy();
     release();
-    await expect(page.getByText("账号不存在，请从账号切换中重新选择。", { exact: true })).toBeVisible();
-    await expect(page.getByRole("heading", { name: account.display_name, level: 1, exact: true })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "打开账号对话", exact: true })).toBeDisabled();
-    // An unavailable account has no create control in the current workspace.
-    await expect(page.getByRole("button", { name: "新建栏目", exact: true })).toHaveCount(0);
-    await switchAccount(page, other.display_name);
     await expect(page.getByRole("heading", { name: other.display_name, level: 1, exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "打开账号对话", exact: true }))
-      .toHaveAttribute("title", `与 ${other.display_name} 对话`);
+    await expect(page.getByRole("heading", { name: account.display_name, level: 1, exact: true })).toHaveCount(0);
+    await expect(launcher).toHaveAttribute("title", `与 ${other.display_name} 对话`);
   } finally { release(); }
 });
 
@@ -245,11 +241,11 @@ test("a late default-account refresh cannot replace the account chosen afterward
   await page.goto("/workspace");
   await expect(page.getByRole("button", { name: "切换账号", exact: true })).toContainText(account.display_name);
   await page.getByRole("link", { name: "Skill", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Skill 库", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Skill Libraries", exact: true })).toBeVisible();
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   let captured = false;
-  await page.route(`**/api/creators/${account.id}`, async route => {
+  await page.route("**/api/creator-directory", async route => {
     const response = await route.fetch();
     captured = true;
     await gate;
@@ -309,12 +305,13 @@ test("an open account Skill keeps its scope when the account is deleted elsewher
   });
   const deleted = await request.post(`/api/creators/${account.id}/delete`, { data: {} });
   expect(deleted.ok(), await deleted.text()).toBeTruthy();
+  expect((await deleted.json()).status).toBe("archived");
   await page.clock.fastForward(6000);
-  const missing = page.waitForResponse(response => new URL(response.url()).pathname === `/api/creators/${account.id}`
-    && response.status() === 404);
+  const archived = page.waitForResponse(response => new URL(response.url()).pathname === `/api/creators/${account.id}`
+    && response.ok());
   await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
-  await missing;
-  await expect(page.getByText("账号不存在，请从账号切换中重新选择。", { exact: true })).toBeVisible();
+  expect((await (await archived).json()).is_active).toBe(false);
+  await expect(page.getByText(`账号「${account.display_name}」已从工作区移出。`, { exact: false })).toBeVisible();
   await expect.poll(() => original!.evaluate(element => element.isConnected)).toBe(true);
   await expect(dialog.getByRole("alert").filter({ hasText: "当前账号已切换或暂时无法确认" })).toBeVisible();
   await expect(editor).toHaveValue(draft);
@@ -353,12 +350,12 @@ test("a temporary account read failure preserves the Skill draft until verified 
   const draft = `${await editor.inputValue()}\n\n账号恢复前保留的草稿。`;
   await editor.fill(draft);
   let attempts = 0;
-  await page.route(`**/api/creators/${account.id}`, route => {
+  await page.route("**/api/creator-directory", route => {
     attempts++;
-    return attempts === 1 ? route.fulfill({ status: 503, json: { detail: "受控的账号详情故障" } }) : route.continue();
+    return attempts === 1 ? route.fulfill({ status: 503, json: { detail: "受控的账号目录故障" } }) : route.continue();
   });
   await page.clock.fastForward(6000);
-  const failure = page.waitForResponse(result => new URL(result.url()).pathname === `/api/creators/${account.id}`
+  const failure = page.waitForResponse(result => new URL(result.url()).pathname === "/api/creator-directory"
     && result.status() === 503);
   await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
   await failure;

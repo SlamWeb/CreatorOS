@@ -1,18 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 import { Check, ChevronsUpDown, GalleryVerticalEnd, LayoutGrid, Plus, Search, Trash2 } from "lucide-react";
-import { apiUrl, request, studioApi } from "../api/client";
-import type { CreatorDirectoryItem, PageResponse, SeriesView, TopicView } from "../api/types";
+import { apiUrl } from "../api/client";
+import type { CreatorDirectoryItem, SeriesView } from "../api/types";
 import { UnseenDot } from "./TaskInbox";
 import { WorkspaceDialog } from "./WorkspaceDialog";
 import "./account-navigator.css";
 
-function SeriesCard({ item, cover, active, unseen, onSelect }: {
-  item: SeriesView; cover?: string; active: boolean; unseen: boolean; onSelect: () => void;
+function SeriesCard({ item, active, unseen, onSelect }: {
+  item: SeriesView; active: boolean; unseen: boolean; onSelect: () => void;
 }) {
   return <button type="button" className={`rail-series${active ? " active" : ""}`}
     aria-current={active ? "page" : undefined} aria-label={item.name} onClick={onSelect}>
-    <span className="account-series-thumb" aria-hidden="true"><GalleryVerticalEnd size={18} />{cover && <img src={apiUrl(cover)} alt="" width={48} height={48} loading="lazy" onError={event => { event.currentTarget.hidden = true; }} />}</span>
+    <span className="account-series-thumb" aria-hidden="true"><GalleryVerticalEnd size={18} />
+      {item.preview_url && <img key={item.preview_url} src={apiUrl(item.preview_url)} alt="" width={48} height={48} loading="lazy"
+        decoding="async" onError={event => { event.currentTarget.hidden = true; }} />}
+    </span>
     <span className="account-series-name" title={item.name}>{item.name}</span>{unseen && <UnseenDot label="栏目有未查看内容" />}
   </button>;
 }
@@ -31,28 +33,6 @@ export function AccountNavigator({ accounts, accountsLoading, accountsIncomplete
   const [search, setSearch] = useState("");
   const [seriesSearch, setSeriesSearch] = useState("");
   const seriesNav = useRef<HTMLElement>(null);
-  const recent = useQuery({ queryKey: ["runs", "account-overview", account?.id],
-    queryFn: () => studioApi.runsPage(0, account!.id), enabled: !!account, staleTime: 60_000, retry: false });
-  const covers = useMemo(() => {
-    const bySeries = new Map<string, string>();
-    for (const run of [...(recent.data?.items ?? [])].sort((a, b) => b.updated_at.localeCompare(a.updated_at))) {
-      if (run.creator_id === account?.id && run.cover_url && !bySeries.has(run.series_id)) bySeries.set(run.series_id, run.cover_url);
-    }
-    return bySeries;
-  }, [account?.id, recent.data]);
-  // Recent account runs may all belong to one busy series. Fetch a bounded
-  // fallback only for visible series that are missing a recent cover.
-  const missing = series.filter(item => !covers.has(item.id)).slice(0, 8);
-  const fallbackCovers = useQueries({ queries: missing.map(item => ({
-    queryKey: ["series-cover", item.id],
-    queryFn: () => request<PageResponse<TopicView>>(`/api/series/${encodeURIComponent(item.id)}/topic-library?state=all&offset=0&limit=20&order=created`),
-    enabled: !!account && !recent.isPending, staleTime: 60_000, retry: false,
-  })) });
-  const displayCovers = new Map(covers);
-  missing.forEach((item, index) => {
-    const cover = fallbackCovers[index]?.data?.items.find(topic => topic.cover_url)?.cover_url;
-    if (cover) displayCovers.set(item.id, cover);
-  });
   useEffect(() => { setSeriesSearch(""); }, [account?.id, series[0]?.creator_id]);
   const matchingAccounts = accounts.filter(item => item.display_name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
   const matchingSeries = series.filter(item => item.name.toLocaleLowerCase().includes(seriesSearch.trim().toLocaleLowerCase()));
@@ -90,7 +70,7 @@ export function AccountNavigator({ accounts, accountsLoading, accountsIncomplete
     </div>
     {(account || series.length > 0) && <div className="account-series-navigation">
       <nav ref={seriesNav} className="account-nav-series" aria-label="当前账号的栏目">
-        {matchingSeries.map(item => <SeriesCard key={item.id} item={item} cover={displayCovers.get(item.id)}
+        {matchingSeries.map(item => <SeriesCard key={item.id} item={item}
           active={selectedSeriesId === item.id && ["content", "materials", "playlist"].includes(shownView)} unseen={hasUnseen(item.id)} onSelect={() => onSelectSeries(item.id)} />)}
         <button type="button" className="account-series-create" aria-label="新建栏目" disabled={createSeriesDisabled} onClick={onCreateSeries}><Plus size={15} aria-hidden="true" />新建栏目</button>
       </nav>

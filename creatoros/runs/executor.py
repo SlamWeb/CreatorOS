@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from threading import Event, RLock, Thread
 from time import monotonic
 from uuid import uuid4
 
+from .models import RunExecutionResult
 from .ownership import ExecutionOwnershipError
 from .service import ContentRunError, ContentRunExecutionError, ContentRunService, UnconfirmedPersistenceError
 from .queue import ProductionQueue
@@ -35,8 +37,10 @@ class ManagedRunExecutor:
     """Durable explicit submissions, bounded topic concurrency and shutdown."""
 
     def __init__(self, service: ContentRunService, *, shutdown_timeout: float = 8.0,
-                 max_concurrency: int | None = None):
+                 max_concurrency: int | None = None,
+                 on_validated: Callable[[RunExecutionResult], None] | None = None):
         self.service = service
+        self.on_validated = on_validated
         self.shutdown_timeout = shutdown_timeout
         if max_concurrency is None:
             try:
@@ -248,8 +252,9 @@ class ManagedRunExecutor:
 
     def _run(self, prepared: dict, owner_id: str, cancel: Event, item_id: int, queue_version: int) -> None:
         preserve_queue = False
+        result = None
         try:
-            self.service.execute_claimed(prepared, owner_id=owner_id, cancel_event=cancel)
+            result = self.service.execute_claimed(prepared, owner_id=owner_id, cancel_event=cancel)
         except UnconfirmedPersistenceError:
             preserve_queue = True
             self._pause("交付结果未知且数据库状态无法保存；已停止派发，请核对执行记录。")
@@ -264,3 +269,8 @@ class ManagedRunExecutor:
             if not preserve_queue:
                 self.queue.finish(item_id, prepared["run_id"], expected_attempt_id=prepared["attempt_id"],
                                   expected_queue_version=queue_version)
+        if result is not None and self.on_validated is not None:
+            try:
+                self.on_validated(result)
+            except Exception:
+                logger.exception("Could not schedule a preview for the validated revision")

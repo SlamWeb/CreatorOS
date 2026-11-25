@@ -259,7 +259,7 @@ class SeriesCompositionService:
     def rename_series(self, series_id: str, *, name: str, expected_revision: int,
                       request_id: str, origin: str) -> dict:
         """Rename current metadata, keeping historical inputs and a frozen receipt."""
-        from .queries import StudioQueryService, _visible_topic
+        from .queries import StudioQueryService
 
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             raise CompositionError("栏目名称须为 1–120 字符。")
@@ -284,11 +284,7 @@ class SeriesCompositionService:
                 self._check_revision(series, expected_revision)
                 series.name = payload["name"]
                 session.flush()
-                topics = list(session.scalars(select(Topic).where(
-                    Topic.series_id == series_id, _visible_topic())))
-                runs = list(session.scalars(select(ContentRun).where(
-                    ContentRun.topic_id.in_([topic.id for topic in topics])))) if topics else []
-                view = StudioQueryService._series_view(series, topics, runs).model_dump(mode="json")
+                view = StudioQueryService(self.database)._series_views(session, [series])[0].model_dump(mode="json")
                 response = {"request_id": request_id, "deduplicated": False, "series": view}
                 session.add(WriteReceipt(request_id=request_id, operation="rename_series", resource_id=series_id,
                     origin=origin, response_json={"creator_id": series.creator_id,

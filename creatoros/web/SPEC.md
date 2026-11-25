@@ -1,5 +1,12 @@
 # CreatorOS Web API SPEC
 
+## 栏目首屏性能
+
+- `GET /api/series?preview=true`、`GET /api/series/{series_id}/topic-library?preview=true` 提供已验收产物的预览链接。作品摘要根据冻结 Run 和版本记录提供封面身份。独立预览请求校验版本归属，并按尺寸复用派生文件。原图、验收和下载仍走现有完整校验。
+- `GET /api/runs/{run_id}/revisions/{revision_id}/cards/{order}/preview` 支持 96、480、640 像素宽的 WebP，按版本、原图校验和及编码配置缓存。预览命中和 304 均核对原记录和文件路径。第一张图在新任务验收后尝试后台预生成 96 和 480 像素预览，旧图和未预生成的图在首次请求时生成。派生文件单独存放，可以再生成。
+- 作品列表的历史调研使用批量读取及轻量可用性判断。筛选、顺序、去重、移除和任务占用继续沿用原有规则。绕过应用修改已发布附件导致的摘要冲突，会在调研、候选选择或制作的完整校验阶段提示。
+- `GET /api/series/{series_id}/skills?summary=true` 读取当前栏目池和默认项，使用登记信息与 Skill 正文元数据。摘要供浏览展示，版本选择、编辑、发布和冻结由完整读取和写入入口处理。
+
 ## 新栏目初始化 Skill 池
 
 - `POST /api/series` 接受 `creator_id` 和 `skill_ids`。非空列表要求活动账号，每个家族仅选一个可用版本，不能与旧绑定字段混用。HTTP 请求使用 `request_id` 幂等，改动账号、栏目或列表后沿用该 ID 返回 409。

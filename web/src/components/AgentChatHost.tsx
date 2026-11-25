@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { studioApi } from "../api/client";
-import { AccountChatPanel } from "./AccountChatPanel";
 import { BrandMark } from "./BrandMark";
 import { AgentChatContext, type ChatTarget } from "../features/agent/chatHostContext";
+
+const AccountChatPanel = lazy(() => import("./AccountChatPanel").then(module => ({ default: module.AccountChatPanel })));
 
 type ChatState = ChatTarget & { isOpen: boolean; seedId?: number; defaultPath?: string };
 const storageKey = "creatoros.agent.panel.v1";
@@ -25,7 +26,7 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
   const routePathRef = useRef(routePath);
   routePathRef.current = routePath;
   const standalone = location.pathname === "/agent";
-  const account = useQuery({ queryKey: ["creator", state.creatorId], queryFn: () => studioApi.creator(state.creatorId!),
+  const account = useQuery({ queryKey: ["creator", state.creatorId], queryFn: ({ signal }) => studioApi.creator(state.creatorId!, signal),
     enabled: state.isOpen && !standalone && !!state.creatorId && !state.accountName, retry: false });
   const accountName = state.accountName ?? account.data?.display_name ?? (state.creatorId ? "账号" : "全部账号");
   const opener = useRef<HTMLButtonElement>(null);
@@ -77,8 +78,10 @@ export function AgentChatProvider({ children }: { children: ReactNode }) {
       disabled={!launcherReady}
       aria-expanded={visible} title={!launcherReady ? "正在确定当前账号" : state.creatorId ? `与 ${accountName} 对话` : "与 Agent 对话"}
       onClick={() => visible ? close() : open({ creatorId: state.creatorId, accountName: state.accountName })}><BrandMark /></button>}
-    {hasOpened && <AccountChatPanel creatorId={state.creatorId} accountName={accountName} open={visible}
-      onClose={close} openerRef={opener} draftSeed={state.draftSeed} draftSeedId={state.seedId} selectedSessionId={state.sessionId}
-      contextTarget={state.contextTarget} contextTitle={state.contextTitle} />}
+    {hasOpened && <Suspense fallback={visible ? <aside className="account-chat-panel" role="status">正在读取账号对话…</aside> : null}>
+      <AccountChatPanel creatorId={state.creatorId} accountName={accountName} open={visible}
+        onClose={close} openerRef={opener} draftSeed={state.draftSeed} draftSeedId={state.seedId} selectedSessionId={state.sessionId}
+        contextTarget={state.contextTarget} contextTitle={state.contextTitle} />
+    </Suspense>}
   </AgentChatContext.Provider>;
 }

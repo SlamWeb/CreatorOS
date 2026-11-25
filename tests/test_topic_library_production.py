@@ -63,6 +63,55 @@ class TopicProductionViewTests(unittest.TestCase):
         self.assertEqual(self.library("queued")["page"]["total"], 27)
         self.assertEqual(self.client.get("/api/series/agent-notes/topic-library?state=bad").status_code, 422)
 
+    def test_preview_uses_recorded_first_card_and_archived_series_remain_selectable(self):
+        first = self.runs.create("review-1")
+        self.runs.execute(first.id)
+        latest = self.runs.create("review-2")
+        self.runs.execute(latest.id)
+        revision = self.runs.get_active_revision(latest.id)
+        image = revision.validation_json["images"][0]
+        base = f"/api/runs/{latest.id}/revisions/{revision.id}/cards/{image['order']}"
+        query = f"digest={revision.artifact_digest}&checksum={image['sha256']}"
+        original = self.client.get("/api/series").json()[0]
+        self.assertNotIn("preview_url", original)
+        with patch.object(self.app.state.queries.artifacts, "cover_projection",
+                          side_effect=AssertionError("full artifact cover read")):
+            sidebar = self.client.get("/api/series", params={"preview": "true"}).json()[0]
+            self.assertEqual(sidebar.pop("preview_url"), f"{base}/preview?{query}&width=96")
+            self.assertEqual(sidebar, original)
+            items = self.library("produced", preview="true")["items"]
+            gallery = next(row for row in items if row["id"] == "review-2")
+            self.assertEqual(gallery["preview_url"], f"{base}/preview?{query}&width=480")
+            self.assertEqual(gallery["cover_url"], f"{base}?{query}")
+            self.assertEqual((gallery["preview_width"], gallery["preview_height"]), (image["width"], image["height"]))
+
+        with self.db.session() as session:
+            session.get(Series, "agent-notes").is_active = False
+        self.assertEqual(self.client.get("/api/series?preview=true").json(), [])
+        archived = self.client.get("/api/series?preview=true&archived=true").json()[0]
+        self.assertEqual(archived["preview_url"], f"{base}/preview?{query}&width=96")
+        self.assertFalse(archived["is_active"])
+
+    def test_navigation_preview_follows_current_owner_and_preserves_local_topic_history(self):
+        former_run = self.runs.create("review-1")
+        self.runs.execute(former_run.id)
+        self.repo.create_creator(creator_id="next-owner", display_name="Next owner")
+        current = self.client.get("/api/series/agent-notes").json()
+        self.assertIn(f"/runs/{former_run.id}/", self.client.get("/api/series?preview=true").json()[0]["preview_url"])
+        assigned = self.client.post("/api/series/agent-notes/assignment", json={
+            "creator_id": "next-owner", "expected_revision": current["revision"], "request_id": "transfer-cover"})
+        self.assertEqual(assigned.status_code, 200, assigned.text)
+        moved = self.client.get("/api/series?preview=true").json()[0]
+        self.assertEqual(moved["creator_id"], "next-owner")
+        self.assertNotIn("preview_url", moved)
+        history = self.library("produced", preview="true")["items"][0]
+        self.assertIn(f"/runs/{former_run.id}/", history["preview_url"])
+
+        current_run = self.runs.create("review-2")
+        self.runs.execute(current_run.id)
+        new_preview = self.client.get("/api/series?preview=true").json()[0]["preview_url"]
+        self.assertIn(f"/runs/{current_run.id}/", new_preview)
+
     def test_existing_run_keeps_v1_while_unstarted_topic_previews_column_v2(self):
         first = self.make_skill()
         self.bind(first)

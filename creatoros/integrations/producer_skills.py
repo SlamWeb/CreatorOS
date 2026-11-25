@@ -80,6 +80,10 @@ def _validate_skill_frontmatter(content: str) -> dict:
 def declared_skill_outputs(directory: Path) -> list[str]:
     """Output claims from frozen Skill metadata, independent from its use role."""
     metadata = parse_skill_frontmatter((Path(directory) / "SKILL.md").read_text(encoding="utf-8"))
+    return _declared_outputs(metadata)
+
+
+def _declared_outputs(metadata: dict) -> list[str]:
     outputs = metadata.get("creatoros-outputs", [])
     if isinstance(outputs, str):
         outputs = [outputs]
@@ -339,6 +343,49 @@ class ProducerSkillCatalog:
                 "version_number": version["version_number"], "version_status": version["version_status"]}
 
     @_skill_io_locked
+    def summary(self, reference: str) -> dict:
+        """Browse one exact edition without resolving or hashing its assets."""
+        from .skill_versions import version_metadata
+
+        if reference == self.BUILTIN_ID:
+            item = self._builtin_summary()
+            if not (Path(item["local_path"]) / "SKILL.md").is_file():
+                raise ValueError("内置 Skill 正文不可用。")
+            return {**item, "family_id": reference, "version_number": 1,
+                    "version_status": "released"}
+
+        data = self._record(reference)
+        edition = version_metadata(data)
+        directory = self.root / "working" / data["id"]
+        if not directory.exists() and not self._is_link_or_reparse(directory):
+            directory = self.root / "versions" / data["id"]
+            baseline = data.get("release_digest", data["digest"])
+            if (not directory.exists() and not self._is_link_or_reparse(directory)
+                    and isinstance(baseline, str) and re.fullmatch(r"[a-f0-9]{64}", baseline)):
+                directory = self.root / "version-baselines" / data["id"] / baseline
+        path = directory / "SKILL.md"
+        if (self._is_link_or_reparse(directory) or self._is_link_or_reparse(path)
+                or not path.resolve().is_relative_to(self.root) or not path.is_file()):
+            raise ValueError("本地 Skill 正文不可用。")
+        metadata = parse_skill_frontmatter(path.read_text(encoding="utf-8"))
+        compatible = metadata.get("creatoros-output") == "social-content-pack.image-carousel"
+        outputs = _declared_outputs(metadata)
+        role = self._role(data)
+        return {"id": data["id"], **edition, "name": metadata["name"],
+                "display_name": metadata.get("creatoros-display-name") or metadata["name"],
+                "description": metadata["description"], "role": role, "carousel_compatible": compatible,
+                "compatibility_note": data.get("compatibility_note", ""),
+                "commit": data.get("commit"), "github_url": data.get("github_url"), "outputs": outputs,
+                "capabilities": {"outputs": outputs},
+                "producible": compatible and role in self.PRODUCIBLE_ROLES and edition["version_status"] == "released"}
+
+    def check_research_reference(self, skill_id: str, *, require_production: bool) -> None:
+        """Observe availability without restoring or hashing the Skill checkout."""
+        item = self.summary(skill_id)
+        if require_production and not item["producible"]:
+            raise ValueError("当前栏目绑定的 Skill 不可用于生产。")
+
+    @_skill_io_locked
     def describe(self, reference: str) -> dict:
         """An ID names one exact released version or an editable candidate."""
         from .skill_versions import version_metadata
@@ -365,14 +412,16 @@ class ProducerSkillCatalog:
         return {**current, "outputs": outputs, "capabilities": {"outputs": outputs},
                 "producible": self._producible(current) and current["version_status"] == "released"}
 
+    def _builtin_summary(self):
+        return {"id": self.BUILTIN_ID, "name": self.BUILTIN_ID,
+                "description": "把知识点转成图片轮播", "carousel_compatible": True,
+                "compatibility_note": "内置生产技能", "commit": None, "github_url": None,
+                "role": "legacy_end_to_end", "producible": True,
+                "outputs": ["image"], "capabilities": {"outputs": ["image"]},
+                "local_path": str(self.project_root / "creatoros" / "skills" / self.BUILTIN_ID)}
+
     def list(self, *, _described=None):
-        builtin = {"id": self.BUILTIN_ID, "name": self.BUILTIN_ID,
-                   "description": "把知识点转成图片轮播", "carousel_compatible": True,
-                   "compatibility_note": "内置生产技能", "commit": None, "github_url": None,
-                   "role": "legacy_end_to_end", "producible": True,
-                   "outputs": ["image"], "capabilities": {"outputs": ["image"]},
-                   "local_path": str(self.project_root / "creatoros" / "skills" / self.BUILTIN_ID)}
-        items = [builtin]
+        items = [self._builtin_summary()]
         families = {}
         for path in sorted((self.root / "registry").glob("*.json")):
             data = json.loads(path.read_text(encoding="utf-8"))

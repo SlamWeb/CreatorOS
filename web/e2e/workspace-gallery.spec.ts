@@ -46,11 +46,12 @@ async function fixture(request: APIRequestContext) {
 test("column gallery uses validated covers; detail return preserves filter and focus without writes", async ({ page, request }, info) => {
   const data = await fixture(request);
   const writes: string[] = [];
-  const reads = { run: 0, research: 0, overview: 0, library: 0 };
+  const reads = { run: 0, original: 0, research: 0, overview: 0, library: 0 };
   page.on("request", event => {
     const url = new URL(event.url());
     if (event.method() !== "GET") writes.push(url.pathname);
     if (url.pathname === `/api/runs/${data.run.id}`) reads.run++;
+    if (/\/cards\/\d+$/.test(url.pathname)) reads.original++;
     if (url.pathname.endsWith("/topic-research")) reads.research++;
     if (url.pathname === "/api/overview") reads.overview++;
     if (url.pathname.endsWith("/topic-library")) reads.library++;
@@ -65,12 +66,14 @@ test("column gallery uses validated covers; detail return preserves filter and f
   const produced = page.getByTestId(`library-${data.topicIds[0]}`);
   const cover = produced.getByRole("img");
   await expect(cover).toBeVisible();
-  await expect.poll(() => cover.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(720);
+  await expect.poll(() => cover.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(480);
+  await expect(cover).toHaveAttribute("src", /\/preview\?.*width=480/);
   await expect(produced).toHaveCSS("background-color", "rgb(255, 255, 255)");
   const draft = page.getByTestId(`library-${data.topicIds[1]}`);
   await expect(draft.getByRole("img")).toHaveCount(0);
   await expect(page.getByRole("button", { name: /上移|下移/ })).toHaveCount(0);
   expect(reads.run).toBe(0); // Covers are a bulk projection, not N RunDetail calls.
+  expect(reads.original).toBe(0);
   expect(reads.research).toBe(0);
   expect(reads.overview).toBe(0);
   const baselineLibraryReads = reads.library;
@@ -81,6 +84,7 @@ test("column gallery uses validated covers; detail return preserves filter and f
 
   await produced.getByRole("link", { name: "查看内容 已经完成的真实文件卡片" }).click();
   await expect(page.getByRole("heading", { name: "已经完成的真实文件卡片" })).toBeVisible();
+  await expect.poll(() => reads.original).toBeGreaterThan(0);
   await page.getByRole("button", { name: "查看第 2 张", exact: true }).click();
   await expect(page.locator(".carousel-nav")).toContainText("2 / 3");
   await page.getByRole("button", { name: "技术记录", exact: true }).click();
@@ -118,7 +122,7 @@ test("unproduced detail edits the real topic, discussion only prefills, unreadab
   const data = await fixture(request);
   const writes: string[] = [];
   page.on("request", event => { if (event.method() !== "GET") writes.push(new URL(event.url()).pathname); });
-  await page.route("**/cards/1?**", route => route.fulfill({ status: 404, body: "fixture: missing image" }));
+  await page.route("**/cards/1/preview?**", route => route.fulfill({ status: 404, body: "fixture: missing image" }));
   await page.goto(`/?creator=${data.account.id}&series=${data.series.id}&topics=all`);
   await expect(page.getByText("封面暂不可读取")).toBeVisible();
   await page.getByRole("button", { name: "查看选题 还没有生产的文字草稿" }).click();

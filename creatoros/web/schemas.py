@@ -30,6 +30,10 @@ class SeriesView(ApiModel):
     latest_run_status: str | None = None
 
 
+class SeriesPreviewView(SeriesView):
+    preview_url: str
+
+
 class CreatorView(ApiModel):
     id: str
     display_name: str

@@ -1,27 +1,28 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, studioApi } from "../api/client";
 import type { CreatorDirectoryItem, ProducerSkillItem, TopicView } from "../api/types";
 import type { RemovalStatus } from "../api/workspaceLifecycle";
 import { ErrorState, LoadingState } from "../components/PageState";
-import { useAgentChat } from "../features/agent";
-import { SkillInspector } from "../components/SkillInspector";
-import { AccountAnalytics } from "../components/AccountAnalytics";
-import { MediaCollections } from "../components/MediaCollections";
-import { CreatorSkillLibrary } from "../components/SkillLibrary";
+import { useAgentChat } from "../features/agent/chatHostContext";
 import { useWorkInbox } from "../components/TaskInbox";
 import { AccountNavigator } from "../components/AccountNavigator";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { SeriesWorkspace } from "../features/series/SeriesWorkspace";
-import { SeriesPlaylist } from "../features/series/SeriesPlaylist";
 import { useSeriesOperationNavigation } from "../features/series/useSeriesOperationNavigation";
 import { useWorkspaceNavigation } from "../features/workspace/useWorkspaceNavigation";
 import { useCreatorDirectory } from "../api/useCreatorDirectory";
-import { refreshWorkspace } from "../features/workspace/workspaceData";
+import { refreshWorkspace, workspaceSeriesOptions } from "../features/workspace/workspaceData";
 import { WorkspaceRemoval } from "../features/workspace/WorkspaceRemoval";
-import { WorkspaceRecovery } from "../features/workspace/WorkspaceRecovery";
 import "./workspace.css";
+
+const SkillInspector = lazy(() => import("../components/SkillInspector").then(module => ({ default: module.SkillInspector })));
+const AccountAnalytics = lazy(() => import("../components/AccountAnalytics").then(module => ({ default: module.AccountAnalytics })));
+const MediaCollections = lazy(() => import("../components/MediaCollections").then(module => ({ default: module.MediaCollections })));
+const CreatorSkillLibrary = lazy(() => import("../components/SkillLibrary").then(module => ({ default: module.CreatorSkillLibrary })));
+const SeriesPlaylist = lazy(() => import("../features/series/SeriesPlaylist").then(module => ({ default: module.SeriesPlaylist })));
+const WorkspaceRecovery = lazy(() => import("../features/workspace/WorkspaceRecovery").then(module => ({ default: module.WorkspaceRecovery })));
 
 export function WorkspaceRedirect() {
   const { seriesId } = useParams();
@@ -34,28 +35,24 @@ export function WorkspaceRedirect() {
 export function WorkspacePage() {
   const client = useQueryClient();
   const inbox = useWorkInbox();
-  const creators = useCreatorDirectory();
-  const seriesAll = useQuery({ queryKey: ["series-all"], queryFn: studioApi.seriesAll,
-    refetchInterval: q => q.state.data?.some(s => ["queued", "producing", "validating"].includes(s.latest_run_status ?? "")) ? 3000 : false });
+  const creators = useCreatorDirectory({ retryOnMount: false });
+  const seriesAll = useQuery(workspaceSeriesOptions);
   const [routeParams] = useSearchParams();
   const routeSeries = seriesAll.data?.find(item => item.id === routeParams.get("series"));
   const routeCreatorId = routeParams.get("creator") ?? routeSeries?.creator_id
     ?? (!routeParams.has("series") ? creators.items[0]?.id ?? null : null);
-  const targetCreator = useQuery({ queryKey: ["creator", routeCreatorId], queryFn: () => studioApi.creator(routeCreatorId!),
-    enabled: !!routeCreatorId, staleTime: 5_000, retry: false });
-  const accountVerified = !routeCreatorId || (targetCreator.isSuccess && targetCreator.data.id === routeCreatorId);
-  const accountArchived = accountVerified && targetCreator.data?.is_active === false;
-  const accountMissing = !!routeCreatorId && targetCreator.isError && targetCreator.error instanceof ApiError && targetCreator.error.status === 404;
+  const directoryCreator = creators.items.find(item => item.id === routeCreatorId);
+  const needsCreatorDetail = !!routeCreatorId && creators.isSuccess && !directoryCreator;
+  const targetCreator = useQuery({ queryKey: ["creator", routeCreatorId], queryFn: ({ signal }) => studioApi.creator(routeCreatorId!, signal),
+    enabled: needsCreatorDetail, staleTime: 5_000, retry: false });
+  const verifiedDetail = needsCreatorDetail && targetCreator.isSuccess && targetCreator.data.id === routeCreatorId ? targetCreator.data : undefined;
+  const accountVerified = !routeCreatorId || (creators.isSuccess && !!directoryCreator) || !!verifiedDetail;
+  const accountArchived = verifiedDetail?.is_active === false;
+  const accountMissing = needsCreatorDetail && targetCreator.isError && targetCreator.error instanceof ApiError && targetCreator.error.status === 404;
   const accounts = useMemo(() => {
-    if (!routeCreatorId) return creators.items;
-    const target = accountVerified && targetCreator.data?.id === routeCreatorId && !accountArchived ? targetCreator.data : undefined;
-    const others = creators.items.filter(item => item.id !== routeCreatorId);
-    if (!target) return others;
-    return creators.items.some(item => item.id === routeCreatorId)
-      ? creators.items.map(item => item.id === routeCreatorId ? target : item)
-      : [...others, target];
-  }, [creators.items, routeCreatorId, targetCreator.data, accountVerified, accountArchived]);
-  const skills = useQuery({ queryKey: ["producer-skills"], queryFn: studioApi.producerSkills });
+    if (verifiedDetail && !accountArchived) return [...creators.items, verifiedDetail];
+    return creators.items;
+  }, [creators.items, verifiedDetail, accountArchived]);
   const [accountDraft, setAccountDraft] = useState<{ name: string; handle: string } | null>(null);
   const [accountRemoval, setAccountRemoval] = useState<CreatorDirectoryItem | null>(null);
   const [accountRemovalNotice, setAccountRemovalNotice] = useState("");
@@ -129,12 +126,13 @@ export function WorkspacePage() {
     onSuccess: async (result) => { setSeriesDraft(null); await refresh(); selectSeries(result.series.id, result.series.creator_id); },
   });
 
-  const workspaceLoading = creators.isPending || seriesAll.isPending || (!!routeCreatorId && targetCreator.isPending);
-  const workspaceError = (creators.isError && !creators.data) || seriesAll.isError
+  const workspaceLoading = creators.isPending || (seriesAll.isPending && !routeCreatorId && params.has("series"))
+    || (needsCreatorDetail && targetCreator.isPending);
+  const workspaceError = creators.isError || seriesAll.isError
     ? { message: (creators.error ?? seriesAll.error)?.message ?? "读取失败", retry: () => void Promise.all([creators.refetch(), seriesAll.refetch()]) }
-    : routeCreatorId && targetCreator.isError && (!(targetCreator.error instanceof ApiError) || targetCreator.error.status !== 404)
+    : needsCreatorDetail && targetCreator.isError && !accountMissing
       ? { message: `读取当前账号失败：${targetCreator.error.message}`, retry: () => void targetCreator.refetch() }
-      : routeCreatorId && targetCreator.isSuccess && !accountVerified
+      : needsCreatorDetail && targetCreator.isSuccess && !verifiedDetail
         ? { message: "读取当前账号失败：返回账号与请求不一致。", retry: () => void targetCreator.refetch() }
         : null;
   if (params.get("view") === "bgm") return <Navigate to="/bgm" replace />;
@@ -150,7 +148,7 @@ export function WorkspacePage() {
     if (open) next.set("recovery", "1"); else next.delete("recovery");
     return next;
   }, { replace: !open });
-  const scopeUnavailable = !!inspectedSkill?.creatorId && (workspaceLoading || !!workspaceError || creators.isError
+  const scopeUnavailable = !!inspectedSkill?.creatorId && (workspaceLoading || !!workspaceError || creators.isFetching
     || !accountVerified || account?.id !== inspectedSkill.creatorId);
   const inspectSkill = (skill: ProducerSkillItem) => setInspectedSkill({ skill, creatorId: account?.id,
     seriesId: shownView === "content" ? series?.id : undefined, accountName: account?.display_name });
@@ -175,14 +173,15 @@ export function WorkspacePage() {
       <AccountNavigator accounts={accounts} account={account} series={accountArchived ? [] : accountSeries} selectedSeriesId={seriesId}
         accountsLoading={creators.isFetching} accountsIncomplete={creators.isError} onRetryAccounts={() => void creators.refetch()}
         unassigned={allSeries.filter(item => item.creator_id === null)} onSelectAccount={id => selectAccount(id, true)} onSelectSeries={id => selectSeries(id)}
-        onCreateAccount={beginNewAccount} onCreateSeries={beginNewSeries} createSeriesDisabled={accountArchived || (!!routeCreatorId && !accountVerified)}
+        onCreateAccount={beginNewAccount} onCreateSeries={beginNewSeries}
+        createSeriesDisabled={seriesAll.isPending || accountArchived || (!!routeCreatorId && !accountVerified)}
         hasUnseen={id => inbox.hasUnseen("series", id)}
         onRemove={() => { if (!account) return; deleteAccount.reset(); setAccountRemovalNotice(""); setAccountRemoval(account); }}
         onRecovery={() => setRecovery(true)} shownView={shownView}
         onViewChange={view => setParams(previous => { const next = new URLSearchParams(previous); if (view === "content") next.delete("view"); else next.set("view", view); return next; })} />
       {accountRemovalNotice && <p role="status">{accountRemovalNotice}</p>}
-      {!accountArchived && params.has("series") && !series && <div className="form-error" role="alert"><p>栏目不存在或不属于当前账号，请重新选择栏目。</p><button className="text-link" type="button" onClick={() => setRecovery(true)}>查看已移出的栏目</button></div>}
-      {accountArchived ? <p role="status">账号「{targetCreator.data?.display_name}」已从工作区移出。你可以在「已移出的账号与栏目」中查看历史或恢复。</p> :
+      {!seriesAll.isPending && !accountArchived && params.has("series") && !series && <div className="form-error" role="alert"><p>栏目不存在或不属于当前账号，请重新选择栏目。</p><button className="text-link" type="button" onClick={() => setRecovery(true)}>查看已移出的栏目</button></div>}
+      {accountArchived ? <p role="status">账号「{verifiedDetail?.display_name}」已从工作区移出。你可以在「已移出的账号与栏目」中查看历史或恢复。</p> :
         (accountMissing || params.has("creator") && !account) && <p className="form-error" role="alert">账号不存在，请从账号切换中重新选择。</p>}
       {series && shownView === "materials" && <h1 className="workspace-visually-hidden">{series.name}</h1>}
       {series && !accountArchived && ["content", "materials", "playlist"].includes(shownView) && <nav className="series-view-tabs" aria-label="栏目工作区">
@@ -190,24 +189,29 @@ export function WorkspacePage() {
         {account && <button type="button" aria-pressed={shownView === "materials"} onClick={() => setParams(previous => { const next = new URLSearchParams(previous); next.set("view", "materials"); return next; })}>素材</button>}
         {account && <button type="button" aria-pressed={shownView === "playlist"} onClick={() => setParams(previous => { const next = new URLSearchParams(previous); next.set("view", "playlist"); next.delete("collection"); next.delete("collection_topic"); return next; })}>歌单</button>}
       </nav>}
+      <Suspense fallback={<LoadingState label="正在读取工作区…" />}>
       {account && series && shownView === "playlist" ? <SeriesPlaylist key={series.id} seriesId={series.id} name={series.name} /> :
         account && shownView === "skills" ? <CreatorSkillLibrary key={account.id} creatorId={account.id} onInspect={inspectSkill} /> :
         account && shownView === "materials" ? <MediaCollections key={`${account.id}:${series?.id ?? "account"}`} creatorId={account.id} seriesId={series?.id} /> :
         account && shownView === "data" ? <AccountAnalytics key={account.id} creatorId={account.id} /> :
+        seriesAll.isPending && !accountArchived && !accountMissing ? <LoadingState label="正在读取栏目…" /> :
         !series && !accountSeries.length && !accountMissing && (!params.has("creator") || account) ? <section className="workspace-empty" aria-label="空工作区">
           <h2>{account ? "这个账号还没有栏目" : "还没有账号"}</h2>
           <button type="button" className="button button-primary" onClick={beginNewSeries}>{account ? "新建栏目" : "新建账号"}</button>
         </section> : null}
+      </Suspense>
       {series && shownView === "content" && (!routeCreatorId || account) && <SeriesWorkspace key={series.id} series={series}
         accounts={accounts.map(a => ({ id: a.id, name: a.display_name }))}
-        skills={skills.data?.items ?? []} onInspectSkill={inspectSkill} onDiscuss={discuss} />}
+        onInspectSkill={inspectSkill} onDiscuss={discuss} />}
     </div>
     {accountRemoval && account?.id === accountRemoval.id && <WorkspaceDialog title="删除或移出账号" busy={deleteAccount.isPending} onClose={() => setAccountRemoval(null)}>
       <WorkspaceRemoval key={accountRemoval.id} type="creators" id={accountRemoval.id} name={accountRemoval.display_name} busy={deleteAccount.isPending}
         error={deleteAccount.error?.message} onConfirm={status => deleteAccount.mutate({ target: accountRemoval, status })}
         onCancel={() => setAccountRemoval(null)} />
     </WorkspaceDialog>}
-    {params.has("recovery") && <WorkspaceRecovery accounts={accounts} selectedCreator={targetCreator.data} onClose={() => setRecovery(false)} />}
+    {params.has("recovery") && <Suspense fallback={<LoadingState label="正在读取移出的工作区…" />}>
+      <WorkspaceRecovery accounts={accounts} selectedCreator={directoryCreator ?? verifiedDetail} onClose={() => setRecovery(false)} />
+    </Suspense>}
     {accountDraft && <WorkspaceDialog title="新建账号" busy={createAccount.isPending} onClose={() => setAccountDraft(null)}>
       <form className="workspace-create-form" onSubmit={event => {
         event.preventDefault();
@@ -236,11 +240,14 @@ export function WorkspacePage() {
       </form>
     </WorkspaceDialog>}
     </>}
-    {inspectedSkill && <SkillInspector key={`${inspectedSkill.creatorId ?? "library"}:${inspectedSkill.skill.id}`} skill={inspectedSkill.skill} onClose={() => setInspectedSkill(null)}
+    {inspectedSkill && <Suspense fallback={<LoadingState label="正在读取 Skill…" />}>
+      <SkillInspector key={`${inspectedSkill.creatorId ?? "library"}:${inspectedSkill.skill.id}`} skill={inspectedSkill.skill} onClose={() => setInspectedSkill(null)}
       editContext={{ creatorId: inspectedSkill.creatorId, seriesId: inspectedSkill.seriesId }} scopeUnavailable={scopeUnavailable}
-      onScopeRetry={routeCreatorId === inspectedSkill.creatorId ? () => void targetCreator.refetch() : undefined}
+      onScopeRetry={routeCreatorId === inspectedSkill.creatorId
+        ? () => void (needsCreatorDetail ? targetCreator.refetch() : creators.refetch()) : undefined}
       onAgentEdit={!scopeUnavailable && inspectedSkill.creatorId ? prompt => {
         setInspectedSkill(null); chat.open({ creatorId: inspectedSkill.creatorId!, accountName: inspectedSkill.accountName, draftSeed: prompt });
-      } : undefined} />}
+      } : undefined} />
+    </Suspense>}
   </div>;
 }

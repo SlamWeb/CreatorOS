@@ -301,7 +301,7 @@ class TopicResearchService:
                 logging.getLogger(__name__).warning("Skipping unreadable research history %s", path.name)
         return records
 
-    def snapshot(self, series_id):
+    def _research_binding(self, series_id):
         # Read owner, legacy bindings and the optional modern pool in one SQL
         # statement; file reads and model calls never hold this transaction.
         with self.database.session() as session:
@@ -329,12 +329,19 @@ class TopicResearchService:
             source, selected = "legacy", [(series.skill_name, "content")]
         elif series.mind_skill_id:
             source, selected = "legacy", [(series.mind_skill_id, "content")]
+        return series, creator, source, selected
+
+    def _require_research_skill(self, creator_id, skill_id, source):
+        if creator_id is not None and not self.skill_library.can_use(creator_id, skill_id):
+            raise ValueError("栏目调研 Skill 不属于当前账号可用范围，请重新选择。")
+        if source == "image_defaults" and creator_id is None:
+            raise ValueError("请先明确栏目所属账号，再使用其默认 Skill 调研。")
+
+    def snapshot(self, series_id):
+        series, creator, source, selected = self._research_binding(series_id)
         skills = []
         for skill_id, role in selected:
-            if series.creator_id is not None and not self.skill_library.can_use(series.creator_id, skill_id):
-                raise ValueError("栏目调研 Skill 不属于当前账号可用范围，请重新选择。")
-            if source == "image_defaults" and series.creator_id is None:
-                raise ValueError("请先明确栏目所属账号，再使用其默认 Skill 调研。")
+            self._require_research_skill(series.creator_id, skill_id, source)
             directory = (self.catalog.resolve(skill_id) if source == "legacy" and series.skill_name
                          else self.catalog.locate(skill_id))
             digest = _digest(directory)
@@ -660,6 +667,35 @@ class TopicResearchService:
                 self._project_queue(record)
         return [{k: r[k] for k in ("id", "created_at", "status", "count", "note")}
                 for r in sorted(records, key=lambda r: r["created_at"], reverse=True) if r["series_id"] == series_id]
+
+    def browse_candidates(self, series_id):
+        """Read saved suggestions once. Selection still validates the live Skill in snapshot()."""
+        with self.lock:
+            records = [r for r in self._records() if r["series_id"] == series_id and r["status"] == "ready"]
+            unconfirmed = [r["id"] for r in records if r.get("error_type") == "research_submission_unconfirmed"]
+            if unconfirmed:
+                with self.database.session() as session:
+                    queued = set(session.scalars(select(TopicResearchQueueItem.batch_id).where(
+                        TopicResearchQueueItem.batch_id.in_(unconfirmed), TopicResearchQueueItem.status == "queued")))
+                records = [r for r in records if r["id"] not in queued]
+        if not records:
+            return []
+        try:
+            series, _, source, selected = self._research_binding(series_id)
+            for skill_id, _ in selected:
+                self._require_research_skill(series.creator_id, skill_id, source)
+                self.catalog.check_research_reference(skill_id, require_production=bool(source == "legacy" and series.skill_name))
+            stale = False
+        except (OSError, ValueError, KeyError):
+            stale = True
+        batches = []
+        for record in sorted(records, key=lambda item: item["created_at"], reverse=True):
+            candidates = record["candidates"]
+            if reference := record.get("task_references"):
+                candidates = [{**candidate, "reference_id": reference["id"]} for candidate in candidates]
+            batches.append({"id": record["id"], "created_at": record["created_at"], "status": "ready",
+                            "stale": stale, "candidates": candidates})
+        return batches
 
     def has_history_for_series(self, series_id: str) -> bool:
         """Research batches are durable history even after they finish or fail."""

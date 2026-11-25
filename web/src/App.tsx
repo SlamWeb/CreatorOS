@@ -1,13 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
 import { RouteErrorBoundary } from "./components/RouteErrorBoundary";
 
 // Each page loads on demand. In particular the public home page does not need
 // to download the workspace, Agent, evaluation and production interfaces.
 const Layout = lazy(() => import("./components/Layout").then(module => ({ default: module.Layout })));
-const WorkspacePage = lazy(() => import("./pages/WorkspacePage").then(module => ({ default: module.WorkspacePage })));
-const WorkspaceRedirect = lazy(() => import("./pages/WorkspacePage").then(module => ({ default: module.WorkspaceRedirect })));
+const loadWorkspacePage = () => import("./pages/WorkspacePage");
+const WorkspacePage = lazy(() => loadWorkspacePage().then(module => ({ default: module.WorkspacePage })));
+const WorkspaceRedirect = lazy(() => loadWorkspacePage().then(module => ({ default: module.WorkspaceRedirect })));
 const SkillsPage = lazy(() => import("./pages/SkillsPage").then(module => ({ default: module.SkillsPage })));
 const RunDetailPage = lazy(() => import("./pages/RunsPage").then(module => ({ default: module.RunDetailPage })));
 const AgentPage = lazy(() => import("./pages/AgentPage").then(module => ({ default: module.AgentPage })));
@@ -51,6 +52,18 @@ function HomeEntry() {
 
 function AppShell() {
   const location = useLocation();
+  const workspace = location.pathname === "/workspace" || location.pathname.startsWith("/series/")
+    || (location.pathname === "/" && !!location.search);
+  const needsDirectories = workspace && new URLSearchParams(location.search).get("view") !== "bgm";
+  useEffect(() => {
+    if (needsDirectories) {
+      void Promise.all([
+        loadWorkspacePage(),
+        import("./features/workspace/workspaceData").then(module => module.prefetchWorkspaceDirectories(queryClient)),
+      ])
+        .catch(() => { /* The workspace still owns its loading and error states. */ });
+    }
+  }, [needsDirectories]);
   // Keep the same Layout/Agent provider between workspace and legacy deep links.
   return location.pathname === "/" && !location.search ? <Outlet /> : <RouteErrorBoundary><Suspense fallback={pageLoading}><Layout /></Suspense></RouteErrorBoundary>;
 }

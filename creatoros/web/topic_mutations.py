@@ -10,6 +10,7 @@ import json
 from datetime import timezone
 
 from sqlalchemy import select
+from sqlalchemy.orm import object_session
 
 from creatoros.storage import ContentRun, ContentRunStatus, Series, SkillIteration, Topic, TopicRemoval, WriteReceipt
 from creatoros.storage.models import ProductionQueueItem, ProductionTask, TopicStatus
@@ -81,39 +82,45 @@ def block_reasons(session, topics, runs, discussions=None) -> dict[str, str]:
     return result
 
 
-def topic_view(topic: Topic, runs, *, management_actions=None) -> TopicView:
-    all_related = sorted((run for run in runs if run.topic_id == topic.id),
-                     key=lambda item: (item.created_at, item.id), reverse=True)
-    related = [run for run in all_related if run.task_id is None]
-    task_runs = {}
-    from sqlalchemy.orm import object_session
-    from creatoros.storage import ProductionTask
-    session = object_session(topic)
+def topic_runs(runs, visible_tasks):
+    related = sorted(runs, key=lambda run: (run.created_at, run.id), reverse=True)
     # Include waiting tasks too: a completed image plus a waiting video is still multi-task.
-    visible_tasks = list(session.scalars(select(ProductionTask).where(
-        ProductionTask.topic_id == topic.id, ProductionTask.archived_at.is_(None)))) if session else None
     visible_ids = {task.id for task in visible_tasks} if visible_tasks is not None else {
-        child.task_id for child in all_related if child.task_id}
-    for child in all_related:
+        child.task_id for child in related if child.task_id}
+    task_runs = {}
+    for child in related:
         if child.task_id in visible_ids:
             task_runs.setdefault(child.task_id, child)
+    run = next((child for child in related if child.task_id is None), None)
     task_count = len(visible_ids)
-    collection_id = next((task.collection_id for task in visible_tasks or [] if task.collection_id), None)
     preview = task_runs.get(next(iter(visible_ids))) if task_count == 1 else None
-    run = related[0] if related else None
+    return run, preview, task_count, task_runs
+
+
+def topic_run_actions(topic, run, task_count):
     if run is None:
-        actions = ["start"] if topic.status.value == "queued" and not task_count else ["view"]
-    elif run.status is ContentRunStatus.QUEUED:
-        actions = ["start", "view"]
-    elif run.status in {ContentRunStatus.INTERRUPTED, ContentRunStatus.FAILED} and (
+        return ["start"] if topic.status is TopicStatus.QUEUED and not task_count else ["view"]
+    if run.status is ContentRunStatus.QUEUED:
+        return ["start", "view"]
+    if run.status in {ContentRunStatus.INTERRUPTED, ContentRunStatus.FAILED} and (
             run.status is ContentRunStatus.INTERRUPTED or run.retryable):
-        actions = ["resume", "view"]
-    else:
-        actions = ["view"]
+        return ["resume", "view"]
+    return ["view"]
+
+
+def topic_view(topic: Topic, runs, *, management_actions=None, visible_tasks=None) -> TopicView:
+    if visible_tasks is None:
+        session = object_session(topic)
+        if session is not None:
+            visible_tasks = list(session.scalars(select(ProductionTask).where(
+                ProductionTask.topic_id == topic.id, ProductionTask.archived_at.is_(None))))
+    run, preview, task_count, task_runs = topic_runs(
+        (child for child in runs if child.topic_id == topic.id), visible_tasks)
+    collection_id = next((task.collection_id for task in visible_tasks or [] if task.collection_id), None)
     return TopicView(id=topic.id, series_id=topic.series_id, title=topic.title, brief=topic.brief,
         source=topic.source.value, status=topic.status.value, position=topic.position,
         existing_run_id=run.id if run else None, existing_run_status=run.status.value if run else None,
-        existing_run_version=run.version if run else None, available_actions=actions,
+        existing_run_version=run.version if run else None, available_actions=topic_run_actions(topic, run, task_count),
         edit_digest=edit_digest(topic), management_actions=management_actions or ["get"],
         production_task_count=task_count, production_collection_id=collection_id,
         preview_run_id=preview.id if preview else None,

@@ -109,7 +109,7 @@ test("account links and search work beyond the first 100 accounts", async ({ pag
     return route.continue();
   });
   await page.goto("/skills");
-  await expect(page.getByRole("heading", { name: "Skill 库", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Skill Libraries", exact: true })).toBeVisible();
   await expect(page.getByText("账号列表读取失败", { exact: true })).toBeVisible();
   const createColumn = page.getByRole("button", { name: "创建栏目", exact: true });
   await expect(createColumn).toBeDisabled();
@@ -167,6 +167,12 @@ test("account directory refreshes after concurrent changes without mixing pages"
 
 test("target account distinguishes a missing account from a failed detail read", async ({ page, request }) => {
   const account = await post(request, "/api/creators", { display_name: `账号读取故障-${crypto.randomUUID().slice(0, 8)}` });
+  await page.route("**/api/creator-directory", async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.items = data.items.filter((item: { id: string }) => item.id !== account.id);
+    await route.fulfill({ response, json: data });
+  });
   let failed = false;
   await page.route(`**/api/creators/${account.id}`, async route => {
     if (!failed) {
@@ -353,7 +359,7 @@ test("column selection and produced works remain accessible at desktop and 390px
     // Covers are lazy-loaded; explicitly bring each one into view before
     // asserting its decoded file dimensions, including below-fold cards.
     await image.scrollIntoViewIfNeeded();
-    await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(720);
+    await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(480);
   }
   await page.screenshot({ path: info.outputPath("account-navigator-overview-desktop.png"), fullPage: true });
   const contentLink = works.locator('a[href*="/runs/"]').first();

@@ -1,13 +1,16 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { ChevronLeft, ChevronRight, ListChecks, MoreHorizontal, RefreshCw, Search, X } from "lucide-react";
 import { apiUrl, request, studioApi } from "../api/client";
-import type { PageResponse, ProducerSkillItem, SeriesView, TopicSkillUsage, TopicView, SkillLibraryView } from "../api/types";
+import type { PageResponse, SeriesView, TopicSkillUsage, TopicView } from "../api/types";
 import { StatusPill } from "./StatusPill";
-import { TopicResearchPanel } from "./TopicResearchPanel";
-import { ProductionTasksPanel } from "./ProductionTasksPanel";
+import { useWorkInbox } from "./TaskInbox";
 import "./topic-library.css";
+
+const TopicResearchPanel = lazy(() => import("./TopicResearchPanel").then(module => ({ default: module.TopicResearchPanel })));
+const ProductionTasksPanel = lazy(() => import("./ProductionTasksPanel").then(module => ({ default: module.ProductionTasksPanel })));
+const scrollPositions = new Map<string, number>();
 
 type PendingTopic = { id: string; title: string; selection_state: "pending"; batch_id: string;
   candidate_id: string; angle: string; rationale: string; stale: boolean;
@@ -15,7 +18,15 @@ type PendingTopic = { id: string; title: string; selection_state: "pending"; bat
   production_state?: "unproduced" | "produced"; skill_usage?: TopicSkillUsage };
 type LibraryTopic = PendingTopic | (TopicView & { selection_state: "queued" });
 
-function TopicSkills({ topic }: { topic: LibraryTopic; defaultSkills?: ProducerSkillItem[] }) {
+function hasActiveProduction(topic: LibraryTopic) {
+  return topic.selection_state === "queued" && (
+    (topic.production_task_active_count ?? 0) > 0
+    || ["pending", "running"].includes(topic.production_queue_status ?? "")
+    || ["producing", "validating"].includes(topic.existing_run_status ?? "")
+  );
+}
+
+function TopicSkills({ topic }: { topic: LibraryTopic }) {
   if (topic.skill_usage?.source === "series") return null;
   const usage = topic.skill_usage;
   if (!usage) return null;
@@ -32,20 +43,17 @@ function TopicSkills({ topic }: { topic: LibraryTopic; defaultSkills?: ProducerS
 }
 
 export function TopicLibrary({ seriesId, startButton, compact = false, onDiscuss, productionEnabled = false, batchProductionEnabled = false,
-  heading, headerActions, headerPanels, onViewAll, series, skills = [] }: {
+  heading, headerActions, headerPanels, onViewAll, series }: {
   seriesId: string; startButton: (topic: TopicView) => ReactNode; compact?: boolean;
   onDiscuss?: (title: string, topic?: TopicView) => void; productionEnabled?: boolean; batchProductionEnabled?: boolean;
   heading?: ReactNode; headerActions?: ReactNode; headerPanels?: ReactNode;
   onViewAll?: () => void;
-  series?: SeriesView; skills?: ProducerSkillItem[];
+  series?: SeriesView;
 }) {
   const [params, setParams] = useSearchParams();
   const location = useLocation();
   const client = useQueryClient();
-  const skillPool = useQuery({ queryKey: ["series-skills", seriesId], queryFn: () => request<SkillLibraryView>(`/api/series/${encodeURIComponent(seriesId)}/skills`), enabled: !!series?.creator_id, retry: false });
-  const defaultSkills = skillPool.data?.defaults.image.flatMap(selected => {
-    const skill = [...skillPool.data.items, ...skills].find(item => item.id === selected.skill_id); return skill ? [skill] : [];
-  });
+  const { workspaceContentReady } = useWorkInbox();
   const [researchOpen, setResearchOpen] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [pendingSelection, setPendingSelection] = useState<string[]>([]);
@@ -65,11 +73,25 @@ export function TopicLibrary({ seriesId, startButton, compact = false, onDiscuss
   const rawOffset = Number(params.get(offsetKey) ?? 0);
   const offset = !compact && Number.isSafeInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
   const selecting = !compact && !!params.get("research");
-  const query = useQuery({ queryKey: ["topics", seriesId, "library", state, offset, order, limit],
-    queryFn: () => request<PageResponse<LibraryTopic>>(`/api/series/${encodeURIComponent(seriesId)}/topic-library?state=${state}&offset=${offset}&limit=${limit}&order=${order}`),
-    refetchInterval: q => q.state.data?.items.some(t => t.selection_state === "queued" &&
-      ((t.production_task_active_count ?? 0) > 0 || ["queued", "producing", "validating"].includes(t.existing_run_status ?? ""))) ? 3000 : false,
+  const query = useQuery({ queryKey: ["topics", seriesId, "library", series?.creator_id, state, offset, order, limit],
+    queryFn: ({ signal }) => request<PageResponse<LibraryTopic>>(`/api/series/${encodeURIComponent(seriesId)}/topic-library?state=${state}&offset=${offset}&limit=${limit}&order=${order}&preview=true`, { signal }),
+    enabled: !selecting,
+    staleTime: 15_000,
+    refetchInterval: q => q.state.data?.items.some(hasActiveProduction) ? 3000 : false,
     retry: false });
+  const previousPage = useRef<{ offset: number; items: LibraryTopic[] } | null>(null);
+  useEffect(() => {
+    const items = query.data?.items;
+    if (!items || selecting) return;
+    const previous = previousPage.current;
+    previousPage.current = { offset, items };
+    if (previous?.offset !== offset || previous.items === items) return;
+    const activeIds = new Set(items.filter(hasActiveProduction).map(topic => topic.id));
+    if (previous.items.some(topic => hasActiveProduction(topic) && !activeIds.has(topic.id))) {
+      void client.invalidateQueries({ queryKey: ["series-all", "workspace-previews"], exact: true });
+      void client.invalidateQueries({ queryKey: ["work-inbox"] });
+    }
+  }, [client, offset, query.data, selecting]);
   const eligible = query.data?.items.filter((topic): topic is TopicView & { selection_state: "queued" } =>
     topic.selection_state === "queued" && !topic.production_task_count && topic.available_actions.includes("start")) ?? [];
   const selectedTopics = eligible.filter(topic => selected.includes(topic.id));
@@ -181,19 +203,35 @@ export function TopicLibrary({ seriesId, startButton, compact = false, onDiscuss
   returnParams.delete("topic");
   returnParams.delete("production");
   const detailReturnUrl = location.pathname + (returnParams.size ? `?${returnParams}` : "");
+  const scrollKey = JSON.stringify([series?.creator_id, seriesId, offset]);
+  const contentReady = !!query.data && !query.isError && !selecting && !compact;
+  const hasPreview = !!query.data?.items.some(topic => topic.selection_state === "queued" && topic.preview_url);
   useEffect(() => {
+    if (!contentReady || hasPreview) return;
+    const timer = window.setTimeout(workspaceContentReady, 250);
+    return () => window.clearTimeout(timer);
+  }, [contentReady, hasPreview, workspaceContentReady]);
+  useLayoutEffect(() => {
+    if (!contentReady) return;
+    if (!pageNavigation.current) window.scrollTo(0, scrollPositions.get(scrollKey) ?? 0);
+    const rememberScroll = () => scrollPositions.set(scrollKey, window.scrollY);
+    window.addEventListener("scroll", rememberScroll, { passive: true });
+    return () => window.removeEventListener("scroll", rememberScroll);
+  }, [contentReady, scrollKey]);
+  useLayoutEffect(() => {
     try {
       const saved = JSON.parse(sessionStorage.getItem("creatoros-content-return") ?? "null");
       if (!saved || saved.url !== location.pathname + location.search || typeof saved.focus !== "string") return;
       const target = document.getElementById(saved.focus);
       if (!target || !query.data?.items.some(t => `topic-card-${t.id}` === saved.focus)) return;
       sessionStorage.removeItem("creatoros-content-return");
-      requestAnimationFrame(() => {window.scrollTo(0, Number(saved.y) || 0);target.focus({preventScroll:true});});
+      window.scrollTo(0, Number(saved.y) || 0);
+      target.focus({ preventScroll: true });
     } catch { /* Invalid/stale restoration data must not break the library. */ }
   }, [query.data, location.pathname, location.search]);
   if (selecting) return <section className="topic-library">
     <button className="button button-secondary" onClick={() => setParams(p => { const next = new URLSearchParams(p); for (const key of ["select", "research", "operation"]) next.delete(key); return next; })}>← 返回选题库</button>
-    <TopicResearchPanel key={seriesId} seriesId={seriesId} />
+    <Suspense fallback={<p role="status">正在读取调研…</p>}><TopicResearchPanel key={seriesId} seriesId={seriesId} /></Suspense>
   </section>;
   const pagination = (position: string) => !compact && query.data && (query.data.page.total > limit || offset > 0)
     ? <nav className="library-pagination" aria-label={`选题分页 · ${position}`}>
@@ -238,7 +276,9 @@ export function TopicLibrary({ seriesId, startButton, compact = false, onDiscuss
       </div>
     </div>
     {pagination("顶部")}
-    {!compact && researchOpen && <div id={researchPanelId} className="library-research"><TopicResearchPanel seriesId={seriesId} controlsOnly /></div>}
+    {!compact && researchOpen && <div id={researchPanelId} className="library-research">
+      <Suspense fallback={<p role="status">正在读取调研…</p>}><TopicResearchPanel seriesId={seriesId} controlsOnly /></Suspense>
+    </div>}
     {pendingQueue.data && <div className="library-batch-result" aria-label="入队结果">
       {!!pendingQueue.data.accepted.length && <p role="status">已入队 {pendingQueue.data.accepted.length} 项。</p>}
       {!!pendingQueue.data.failures.length && <div role="alert" className="form-error">{pendingQueue.data.failures.map(message => <p key={message}>{message}</p>)}
@@ -263,7 +303,8 @@ export function TopicLibrary({ seriesId, startButton, compact = false, onDiscuss
       const pending = topic.selection_state === "pending";
       const singleTaskRun = !pending && topic.production_task_count === 1 ? topic.preview_run_id : null;
       const displayRunId = singleTaskRun || (!pending && !topic.production_task_count ? topic.existing_run_id : null);
-      const content = <>{!pending && topic.cover_url ? <CardCover key={topic.cover_url} url={topic.cover_url} title={topic.title} priority={index < 3} />
+      const content = <>{!pending && topic.preview_url ? <CardCover key={topic.preview_url} url={topic.preview_url} title={topic.title} priority={index < 3}
+          width={topic.preview_width} height={topic.preview_height} onReady={workspaceContentReady} />
         : <div className="content-card-no-cover" aria-hidden="true"><span>{pending ? "候选选题" : "暂无封面"}</span></div>}
         <div className="content-card-copy"><h3>{topic.title}</h3>
           {(pending ? topic.angle : topic.brief) && <p>{pending ? topic.angle : topic.brief}</p>}
@@ -275,7 +316,7 @@ export function TopicLibrary({ seriesId, startButton, compact = false, onDiscuss
               onClick={() => rememberReturn(topic.id)}>{content}</Link>
           : <button id={`topic-card-${topic.id}`} type="button" className="content-card-main" aria-label={`查看选题 ${topic.title}`}
               onClick={() => openDetail(topic.id)}>{content}</button>}
-        {(pending || !topic.production_task_count || singleTaskRun) && <TopicSkills topic={topic} defaultSkills={defaultSkills} />}
+        {(pending || !topic.production_task_count || singleTaskRun) && <TopicSkills topic={topic} />}
         <footer className="content-card-footer">
           {pending && !topic.stale && topic.available_actions.includes("prepare_topic_selection") && <input className="content-card-select" type="checkbox"
             aria-label={`选择入队 ${topic.title}`} checked={pendingSelection.includes(topic.id)} disabled={pendingQueue.isPending || batch.isPending}
@@ -337,7 +378,7 @@ export function TopicLibrary({ seriesId, startButton, compact = false, onDiscuss
       }}
       startRemoving={removePromptId === detail.id} onChoose={chooseBatch}
       returnUrl={detailReturnUrl} onOpenRun={() => rememberReturn(detail.id, detailReturnUrl)}
-      series={series} skills={skills} defaultSkills={defaultSkills} startSplitting={params.get("production") === "split"}
+      series={series} startSplitting={params.get("production") === "split"}
       startButton={startButton} onDiscuss={onDiscuss} onChanged={async () => {
         await Promise.all([client.invalidateQueries({queryKey:["topics"]}), client.invalidateQueries({queryKey:["series-all"]})]);
       }} onRemovedChanged={async () => {
@@ -347,20 +388,44 @@ export function TopicLibrary({ seriesId, startButton, compact = false, onDiscuss
   </section>;
 }
 
-function CardCover({ url, title, priority }: {url: string; title: string; priority: boolean}) {
+function CardCover({ url, title, priority, width, height, onReady }: {
+  url: string; title: string; priority: boolean; width?: number | null; height?: number | null; onReady: () => void;
+}) {
+  const frame = useRef<HTMLDivElement>(null);
+  const [nearViewport, setNearViewport] = useState(() => priority || typeof IntersectionObserver === "undefined");
+  const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
-  return failed ? <p className="cover-unavailable">封面暂不可读取</p>
-    : <img className="content-card-cover" src={apiUrl(url)} alt={`${title} · 第一张图片`} width={600} height={800}
-      loading={priority ? "eager" : "lazy"} fetchPriority={priority ? "high" : "auto"} onError={() => setFailed(true)} />;
+  const shouldLoad = priority || nearViewport;
+  const displayWidth = width || 600;
+  const displayHeight = height || 800;
+  useEffect(() => {
+    const target = frame.current;
+    if (shouldLoad || !target) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) {
+        setNearViewport(true);
+        observer.disconnect();
+      }
+    }, { rootMargin: "120px 0px" });
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [shouldLoad]);
+  if (failed) return <p className="cover-unavailable">封面暂不可读取</p>;
+  // Reserve the observed frame even before Chrome has an image source.
+  return <div ref={frame} style={loaded ? undefined : { aspectRatio: `${displayWidth} / ${displayHeight}`, position: "relative" }}>
+    <img className="content-card-cover" src={shouldLoad ? apiUrl(url) : undefined} alt={`${title} · 第一张图片`}
+      width={displayWidth} height={displayHeight} style={loaded ? undefined : { position: "absolute", inset: 0, height: "100%", opacity: 0 }}
+      fetchPriority={priority ? "high" : "auto"} decoding="async" onLoad={() => { setLoaded(true); onReady(); }} onError={() => setFailed(true)} />
+  </div>;
 }
 
-function TopicDetail({ topic, onClose, onRemoved, requestId, startRemoving, onChoose, startButton, onDiscuss, onChanged, onRemovedChanged, returnUrl, onOpenRun, series, skills, defaultSkills, startSplitting }: {
+function TopicDetail({ topic, onClose, onRemoved, requestId, startRemoving, onChoose, startButton, onDiscuss, onChanged, onRemovedChanged, returnUrl, onOpenRun, series, startSplitting }: {
   topic: LibraryTopic; onClose: () => void; onChoose: (topic: PendingTopic) => void;
   onRemoved: () => void; requestId: () => string; startRemoving: boolean;
   returnUrl: string; onOpenRun: () => void;
   startButton: (topic: TopicView) => ReactNode; onDiscuss?: (title: string, topic?: TopicView) => void;
   onChanged: () => Promise<void>; onRemovedChanged: () => Promise<void>;
-  series?: SeriesView; skills: ProducerSkillItem[]; defaultSkills?: ProducerSkillItem[]; startSplitting: boolean;
+  series?: SeriesView; startSplitting: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [title, setTitle] = useState(topic.title);
@@ -379,7 +444,7 @@ function TopicDetail({ topic, onClose, onRemoved, requestId, startRemoving, onCh
   return <dialog ref={dialog} className="topic-detail-dialog" aria-label="选题详情" onCancel={e => {e.preventDefault();onClose();}}>
     <header><span>{pending ? "待选建议" : "选题详情"}</span><button type="button" aria-label="关闭选题详情" onClick={onClose}><X size={18} /></button></header>
     <h2>{topic.title}</h2>
-    {!(topic.selection_state === "queued" && topic.production_task_count) && <TopicSkills topic={topic} defaultSkills={defaultSkills} />}
+    {!(topic.selection_state === "queued" && topic.production_task_count) && <TopicSkills topic={topic} />}
     {editing ? <form className="candidate-editor" onSubmit={e => {e.preventDefault();if(title.trim() && !remove.isPending) save.mutate();}}>
       <label>标题<input required maxLength={240} value={title} onChange={e => setTitle(e.target.value)} /></label>
       <label>切入点<textarea aria-label="切入点" rows={5} maxLength={10000} value={brief} onChange={e => setBrief(e.target.value)} /></label>
@@ -396,8 +461,10 @@ function TopicDetail({ topic, onClose, onRemoved, requestId, startRemoving, onCh
       <button type="button" className="button button-danger" disabled={remove.isPending || save.isPending} onClick={() => setConfirmRemove(true)}>移除</button>
       {onDiscuss && <button type="button" className="button button-quiet" disabled={remove.isPending} onClick={() => {onClose();onDiscuss(topic.title, topic.selection_state === "queued" ? topic : undefined);}}>与 Agent 讨论</button>}
     </div>
-    {!pending && series && <ProductionTasksPanel key={topic.id} topicId={topic.id} series={series} skills={skills}
-      startExpanded={startSplitting} disabled={remove.isPending || save.isPending || confirmRemove} />}
+    {!pending && series && <Suspense fallback={<p role="status">正在读取制作任务…</p>}>
+      <ProductionTasksPanel key={topic.id} topicId={topic.id} series={series}
+        startExpanded={startSplitting} disabled={remove.isPending || save.isPending || confirmRemove} />
+    </Suspense>}
     {confirmRemove && <div className="topic-remove-confirm" role="group" aria-label="确认移除选题">
       <p>{pending ? "移除这条待选建议？移除后会从候选列表隐藏。" : topic.existing_run_id
         ? "移除这张内容卡片？已有产物、生产记录和 Trace 会保留，仍可从原 Run 查看。"

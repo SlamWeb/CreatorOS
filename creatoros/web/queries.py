@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.orm import load_only
 from creatoros.integrations.production_progress import ProductionProgress
 
 from creatoros.storage import (
@@ -19,6 +21,7 @@ from creatoros.storage import (
     PublicationMetric,
     PendingOperation,
     PendingOperationStatus,
+    ProductionTask,
     Series,
     Topic,
     TopicRemoval,
@@ -40,9 +43,10 @@ from .schemas import (
     ManualPublicationView,
     PublicationMetricView,
     SeriesView,
+    SeriesPreviewView,
     TopicView,
 )
-from .topic_mutations import block_reasons, topic_view
+from .topic_mutations import block_reasons, topic_run_actions, topic_runs, topic_view
 
 
 _ACTIONABLE_OPERATION_STATUSES = {
@@ -60,6 +64,61 @@ _ACTIVE_RUN_STATUSES = {ContentRunStatus.PRODUCING, ContentRunStatus.VALIDATING}
 
 def _visible_topic():
     return Topic.id.not_in(select(TopicRemoval.topic_id))
+
+
+def _runs_by_topic(runs):
+    grouped = defaultdict(list)
+    for run in runs:
+        grouped[run.topic_id].append(run)
+    return grouped
+
+
+def _visible_tasks_by_topic(session, topic_ids):
+    grouped = defaultdict(list)
+    for task in session.scalars(select(ProductionTask).options(load_only(
+        ProductionTask.id, ProductionTask.topic_id, ProductionTask.collection_id
+    )).where(ProductionTask.topic_id.in_(topic_ids), ProductionTask.archived_at.is_(None))):
+        grouped[task.topic_id].append(task)
+    return grouped
+
+
+def _library_runs():
+    return select(ContentRun).options(load_only(
+        ContentRun.id, ContentRun.topic_id, ContentRun.task_id, ContentRun.status,
+        ContentRun.version, ContentRun.retryable, ContentRun.created_at, ContentRun.updated_at,
+    ))
+
+
+_CARD_DIGEST = re.compile(r"[a-f0-9]{64}")
+
+
+def _recorded_cover(run_id, revision_id, digest, first_card, count, width):
+    if not isinstance(first_card, dict) or type(count) is not int or count < 1:
+        return {}
+    order, checksum = first_card.get("order"), first_card.get("sha256")
+    if (type(order) is not int or order < 1 or not isinstance(digest, str) or not _CARD_DIGEST.fullmatch(digest)
+            or not isinstance(checksum, str) or not _CARD_DIGEST.fullmatch(checksum)):
+        return {}
+    card = f"/api/runs/{run_id}/revisions/{revision_id}/cards/{order}"
+    query = f"digest={digest}&checksum={checksum}"
+    result = {"cover_url": f"{card}?{query}", "preview_url": f"{card}/preview?{query}&width={width}",
+              "card_count": count}
+    for dimension in ("width", "height"):
+        value = first_card.get(dimension)
+        if type(value) is int and value > 0:
+            result[f"preview_{dimension}"] = value
+    return result
+
+
+def _recorded_cover_query():
+    return select(
+        ContentRun.id, ContentRevision.id.label("revision_id"), ContentRevision.artifact_digest,
+        ContentRevision.validation_json["images"][0].as_json().label("first_card"),
+        ContentRevision.validation_json["card_count"].as_json().label("card_count"),
+    ).select_from(ContentRun).join(
+        ContentRevision, (ContentRevision.content_run_id == ContentRun.id)
+        & (ContentRevision.revision_number == ContentRun.active_revision_number),
+    ).where(ContentRevision.artifact_directory != "", ContentRevision.artifact_digest.is_not(None))
 
 
 def _error_message(value: str | None) -> str | None:
@@ -111,7 +170,7 @@ class StudioQueryService:
             topics = list(session.scalars(select(Topic).where(_visible_topic()).order_by(Topic.position, Topic.id)))
             runs = list(session.scalars(select(ContentRun).order_by(ContentRun.updated_at.desc())))
             return PageResponse(
-                items=self._creator_views(creators, series, topics, runs),
+                items=self._creator_views(session, creators, series, topics, runs),
                 page=PageInfo(offset=offset, limit=limit, total=total),
             )
 
@@ -135,31 +194,16 @@ class StudioQueryService:
                 )
             ) if series else []
             runs = list(session.scalars(select(ContentRun).order_by(ContentRun.updated_at.desc())))
-            return self._creator_views([creator], series, topics, runs)[0]
+            return self._creator_views(session, [creator], series, topics, runs)[0]
 
-    def list_series(self, *, archived: bool = False) -> list[SeriesView]:
+    def list_series(self, *, archived: bool = False, preview: bool = False) -> list[SeriesView]:
         """全部栏目（含未分配账号的），供创作空间三栏使用。"""
         with self.database.session() as session:
             statement = select(Series).outerjoin(Creator).where(Series.is_active.is_(not archived))
             if not archived:
                 statement = statement.where(Series.creator_id.is_(None) | Creator.is_active.is_(True))
-            all_series = list(session.scalars(statement.order_by(Series.created_at, Series.id)))
-            topics = list(session.scalars(select(Topic).where(_visible_topic()).order_by(Topic.position, Topic.id)))
-            runs = list(session.scalars(select(ContentRun).order_by(ContentRun.updated_at.desc())))
-            topics_by_series: dict[str, list[Topic]] = {}
-            for topic in topics:
-                topics_by_series.setdefault(topic.series_id, []).append(topic)
-            runs_by_topic: dict[str, list[ContentRun]] = {}
-            for run in runs:
-                runs_by_topic.setdefault(run.topic_id, []).append(run)
-            return [
-                self._series_view(
-                    item,
-                    topics_by_series.get(item.id, []),
-                    [run for topic in topics_by_series.get(item.id, []) for run in runs_by_topic.get(topic.id, [])],
-                )
-                for item in all_series
-            ]
+            series = list(session.scalars(statement.order_by(Series.created_at, Series.id)))
+            return self._series_views(session, series, preview=preview)
 
     def archived_series(self, creator_id: str) -> list[SeriesView]:
         with self.database.session() as session:
@@ -167,25 +211,57 @@ class StudioQueryService:
                 raise ValueError("账号不存在。")
             rows = list(session.scalars(select(Series).where(
                 Series.creator_id == creator_id, Series.is_active.is_(False)).order_by(Series.created_at, Series.id)))
-            topics = list(session.scalars(select(Topic).where(Topic.series_id.in_([r.id for r in rows]), _visible_topic()))) if rows else []
-            runs = list(session.scalars(select(ContentRun).where(ContentRun.topic_id.in_([t.id for t in topics])))) if topics else []
-            return [self._series_view(row, [t for t in topics if t.series_id == row.id],
-                    [r for r in runs if any(t.id == r.topic_id and t.series_id == row.id for t in topics)]) for row in rows]
+            return self._series_views(session, rows)
 
     def get_series(self, series_id: str) -> SeriesView | None:
         with self.database.session() as session:
             series = session.get(Series, series_id)
             if series is None:
                 return None
-            topics = list(session.scalars(select(Topic).where(Topic.series_id == series_id, _visible_topic())))
-            runs = list(
-                session.scalars(
-                    select(ContentRun)
-                    .where(ContentRun.topic_id.in_([item.id for item in topics]))
-                    .order_by(ContentRun.updated_at.desc())
-                )
-            ) if topics else []
-            return self._series_view(series, topics, runs)
+            return self._series_views(session, [series])[0]
+
+    def _series_views(self, session, series, *, preview=False, topics=None, runs=None) -> list[SeriesView]:
+        if not series:
+            return []
+        series_ids = [item.id for item in series]
+        topic_scope = (Topic.series_id.in_(series_ids), _visible_topic())
+        if topics is None:
+            topics = list(session.scalars(select(Topic).options(load_only(
+                Topic.id, Topic.series_id, Topic.status)).where(*topic_scope)))
+        if runs is None:
+            runs = session.scalars(_library_runs().join(Topic).where(*topic_scope)) if topics else []
+        by_series = defaultdict(list)
+        for topic in topics:
+            by_series[topic.series_id].append(topic)
+        tasks = _visible_tasks_by_topic(session, select(Topic.id).where(*topic_scope)) if topics else {}
+        runs = _runs_by_topic(runs)
+        covers = self._series_preview_projection(session, series_ids) if preview and self.artifacts is not None else {}
+        return [self._series_view(item, by_series[item.id], runs, tasks, covers.get(item.id)) for item in series]
+
+    @staticmethod
+    def _series_preview_projection(session, series_ids):
+        rows = session.execute(
+            _recorded_cover_query().add_columns(Topic.series_id).join(Topic, ContentRun.topic_id == Topic.id)
+            .join(Series, Series.id == Topic.series_id)
+            .outerjoin(ProductionTask, ContentRun.task_id == ProductionTask.id)
+            .where(Series.id.in_(series_ids), _visible_topic(),
+                   ContentRun.input_snapshot_json["creator_id"].as_string() == Series.creator_id,
+                   ContentRun.input_snapshot_json["series_id"].as_string() == Series.id,
+                   ContentRun.input_snapshot_json["topic_id"].as_string() == Topic.id,
+                   ContentRevision.production_input_json["creator_id"].as_string() == Series.creator_id,
+                   ContentRevision.production_input_json["series_id"].as_string() == Series.id,
+                   ContentRevision.production_input_json["topic_id"].as_string() == Topic.id,
+                   (ContentRun.task_id.is_(None) | (ProductionTask.archived_at.is_(None)
+                                                 & (ProductionTask.topic_id == Topic.id))))
+            .order_by(Topic.series_id, ContentRun.created_at.desc(), ContentRun.id.desc())
+        )
+        covers = {}
+        for run_id, revision_id, digest, first_card, count, series_id in rows:
+            if series_id not in covers:
+                cover = _recorded_cover(run_id, revision_id, digest, first_card, count, 96)
+                if cover:
+                    covers[series_id] = cover["preview_url"]
+        return covers
 
     def list_topics(
         self, series_id: str, *, offset: int, limit: int
@@ -211,7 +287,7 @@ class StudioQueryService:
             topic_ids = [item.id for item in topics]
             runs = list(
                 session.scalars(
-                    select(ContentRun)
+                    _library_runs()
                     .where(ContentRun.topic_id.in_(topic_ids))
                     .order_by(ContentRun.updated_at.desc())
                 )
@@ -226,29 +302,32 @@ class StudioQueryService:
             topic = session.get(Topic, topic_id)
             if topic is None or session.get(TopicRemoval, topic_id) is not None:
                 return None
-            runs = list(session.scalars(select(ContentRun).where(ContentRun.topic_id == topic_id)))
+            runs = list(session.scalars(_library_runs().where(ContentRun.topic_id == topic_id)))
             return self._topic_views(session, [topic], runs)[0]
 
     def _topic_views(self, session, topics, runs):
-        from creatoros.storage.models import ProductionQueueItem, ContentRevision
+        from creatoros.storage.models import ProductionQueueItem
         queue_rows = session.scalars(select(ProductionQueueItem).join(
             ContentRevision, ProductionQueueItem.revision_id == ContentRevision.id).join(
             ContentRun, ProductionQueueItem.run_id == ContentRun.id).where(
             ContentRun.id.in_([run.id for run in runs]),
             ContentRevision.revision_number == ContentRun.active_revision_number)) if runs else []
         queue_by_run = {item.run_id: item for item in queue_rows}
-        pending_ids = list(session.scalars(select(ProductionQueueItem.id).where(
+        pending_ids = session.scalars(select(ProductionQueueItem.id).where(
             ProductionQueueItem.status == "pending").order_by(
-            ProductionQueueItem.submitted_at, ProductionQueueItem.id))) if queue_by_run else []
+            ProductionQueueItem.submitted_at, ProductionQueueItem.id)) if queue_by_run else []
+        pending_positions = {queue_id: position for position, queue_id in enumerate(pending_ids, 1)}
         reasons = block_reasons(session, topics, runs, self.discussions)
+        tasks_by_topic = _visible_tasks_by_topic(session, [topic.id for topic in topics]) if topics else {}
+        runs_by_topic = _runs_by_topic(runs)
         items = []
         for topic in topics:
-            view = topic_view(topic, runs, management_actions=["get"] if topic.id in reasons
-                              else ["get", "update", "remove"])
+            view = topic_view(topic, runs_by_topic[topic.id], visible_tasks=tasks_by_topic[topic.id],
+                              management_actions=["get"] if topic.id in reasons else ["get", "update", "remove"])
             queue = queue_by_run.get(view.existing_run_id)
             if queue is not None:
                 view.production_queue_status = queue.status
-                view.production_queue_position = pending_ids.index(queue.id) + 1 if queue.id in pending_ids else None
+                view.production_queue_position = pending_positions.get(queue.id)
                 if queue.status in {"pending", "running"}:
                     view.available_actions = [action for action in view.available_actions if action != "start"]
                 elif queue.status == "needs_attention" and view.existing_run_status == "queued":
@@ -260,6 +339,47 @@ class StudioQueryService:
         with self.database.session() as session:
             return dict(session.execute(select(Topic.id, Topic.created_at).where(
                 Topic.series_id == series_id, _visible_topic())).all())
+
+    def topic_library_index(self, series_id, *, order, filter_production):
+        """Read only the ordering and filter keys, before hydrating any topic views."""
+        with self.database.session() as session:
+            series = session.get(Series, series_id)
+            if series is None:
+                return None
+            scope = (Topic.series_id == series_id, _visible_topic())
+            topics = session.execute(select(Topic.id, Topic.created_at, Topic.updated_at).where(
+                *scope).order_by(Topic.position, Topic.created_at, Topic.id)).all()
+            if not topics:
+                return series, [], {}, {}
+            by_topic = {}
+            if order == "recent" or filter_production:
+                by_topic = _runs_by_topic(session.scalars(_library_runs().join(Topic).where(*scope)))
+            activity = {}
+            if order == "created":
+                activity = {topic.id: topic.created_at for topic in topics}
+            elif order == "recent":
+                for topic in topics:
+                    latest = max(by_topic[topic.id], key=lambda run: (run.created_at, run.id), default=None)
+                    activity[topic.id] = max(topic.created_at, topic.updated_at, latest.updated_at if latest else topic.updated_at)
+            display_runs = {}
+            if filter_production:
+                tasks_by_topic = _visible_tasks_by_topic(session, select(Topic.id).where(*scope))
+                for topic in topics:
+                    run, preview, _, _ = topic_runs(by_topic[topic.id], tasks_by_topic[topic.id])
+                    chosen = preview or run
+                    if chosen:
+                        display_runs[topic.id] = chosen.id
+            return series, [topic.id for topic in topics], activity, display_runs
+
+    def topic_library_page(self, series_id, topic_ids):
+        if not topic_ids:
+            return {}
+        with self.database.session() as session:
+            topics = list(session.scalars(select(Topic).where(
+                Topic.series_id == series_id, Topic.id.in_(topic_ids), _visible_topic())))
+            runs = list(session.scalars(_library_runs().where(
+                ContentRun.topic_id.in_([topic.id for topic in topics])))) if topics else []
+            return {topic.id: topic.model_dump(mode="json") for topic in self._topic_views(session, topics, runs)}
 
     def topic_activity_times(self, series_id: str) -> dict[str, datetime]:
         """Read-only sort keys; latest Run matches the card's Run selection."""
@@ -315,25 +435,36 @@ class StudioQueryService:
                 page=PageInfo(offset=offset, limit=limit, total=total),
             )
 
-    def topic_production_projection(self, run_ids: list[str]) -> dict[str, dict[str, Any]]:
+    def topic_production_projection(self, run_ids: list[str], *, include_input=True) -> dict[str, dict[str, Any]]:
         """Current task input and recorded final delivery, one bulk read, no file I/O."""
         if not run_ids:
             return {}
-        with self.database.session() as session:
-            rows = session.execute(select(ContentRun, ContentRevision).outerjoin(ContentRevision,
+        statement = select(ContentRun.id, ContentRevision.artifact_directory, ContentRevision.artifact_digest,
+                           ContentRevision.validation_json).outerjoin(ContentRevision,
                 (ContentRevision.content_run_id == ContentRun.id)
                 & (ContentRevision.revision_number == ContentRun.active_revision_number))
-                .where(ContentRun.id.in_(set(run_ids)))).all()
+        if include_input:
+            statement = statement.add_columns(ContentRevision.production_input_json, ContentRun.input_snapshot_json)
+        with self.database.session() as session:
             result = {}
-            for run, revision in rows:
-                validation = revision.validation_json if revision else None
-                delivered = bool(revision and revision.artifact_directory and revision.artifact_digest
-                                 and isinstance(validation, dict) and validation.get("images")
+            for run_id, directory, digest, validation, *inputs in session.execute(
+                    statement.where(ContentRun.id.in_(set(run_ids)))):
+                delivered = bool(directory and digest and isinstance(validation, dict) and validation.get("images")
                                  and validation.get("card_count", 0) > 0)
-                result[run.id] = {"production_state": "produced" if delivered else "unproduced",
-                    "input": (revision.production_input_json if revision and revision.production_input_json
-                              else run.input_snapshot_json)}
+                row = {"production_state": "produced" if delivered else "unproduced"}
+                if include_input:
+                    row["input"] = inputs[0] or inputs[1]
+                result[run_id] = row
             return result
+
+    def topic_preview_projection(self, run_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Advertise recorded covers without opening the artifact or its images."""
+        if self.artifacts is None or not run_ids:
+            return {}
+        with self.database.session() as session:
+            return {run_id: _recorded_cover(run_id, revision_id, digest, first_card, count, 480)
+                    for run_id, revision_id, digest, first_card, count in session.execute(
+                        _recorded_cover_query().where(ContentRun.id.in_(set(run_ids))))}
 
     def topic_cover_projection(self, run_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Project validated covers for a library page with one bulk DB read."""
@@ -515,7 +646,7 @@ class StudioQueryService:
                 )
             )
             removed = set(session.scalars(select(TopicRemoval.topic_id)))
-            creator_views = self._creator_views(creators, series, [t for t in topics if t.id not in removed], runs)
+            creator_views = self._creator_views(session, creators, series, [t for t in topics if t.id not in removed], runs)
             creator_by_id = {item.id: item for item in creators}
             series_by_id = {item.id: item for item in series}
             topics_by_id = {item.id: item for item in topics}
@@ -540,18 +671,12 @@ class StudioQueryService:
                 pending_operations=[self._operation_view(item, include_token=False) for item in operations],
             )
 
-    def _creator_views(self, creators, series, topics, runs) -> list[CreatorView]:
-        topics_by_series: dict[str, list[Topic]] = {}
-        for topic in topics:
-            topics_by_series.setdefault(topic.series_id, []).append(topic)
-        runs_by_topic: dict[str, list[ContentRun]] = {}
-        for run in runs:
-            runs_by_topic.setdefault(run.topic_id, []).append(run)
-        series_by_creator: dict[str, list[Series]] = {}
-        for item in series:
-            if not item.is_active:
-                continue
-            series_by_creator.setdefault(item.creator_id, []).append(item)
+    def _creator_views(self, session, creators, series, topics, runs) -> list[CreatorView]:
+        creator_ids = {creator.id for creator in creators}
+        active = [item for item in series if item.is_active and item.creator_id in creator_ids]
+        series_by_creator = defaultdict(list)
+        for item in self._series_views(session, active, topics=topics, runs=runs):
+            series_by_creator[item.creator_id].append(item)
         return [
             CreatorView(
                 id=creator.id,
@@ -561,19 +686,20 @@ class StudioQueryService:
                 timezone=creator.timezone,
                 daily_content_limit=creator.daily_content_limit,
                 is_active=creator.is_active,
-                series=[
-                    self._series_view(item, topics_by_series.get(item.id, []), [run for topic in topics_by_series.get(item.id, []) for run in runs_by_topic.get(topic.id, [])])
-                    for item in series_by_creator.get(creator.id, [])
-                ],
+                series=series_by_creator[creator.id],
             )
             for creator in creators
         ]
 
     @staticmethod
-    def _series_view(series: Series, topics: list[Topic], runs: list[ContentRun]) -> SeriesView:
+    def _series_view(series: Series, topics, runs_by_topic, tasks_by_topic, preview_url) -> SeriesView:
+        runs = [run for topic in topics for run in runs_by_topic[topic.id]]
         latest_status = max(runs, key=lambda run: (run.created_at, run.id)).status.value if runs else None
-        available = sum("start" in StudioQueryService._topic_view(topic, runs).available_actions for topic in topics)
-        return SeriesView(
+        available = 0
+        for topic in topics:
+            run, _, task_count, _ = topic_runs(runs_by_topic[topic.id], tasks_by_topic[topic.id])
+            available += "start" in topic_run_actions(topic, run, task_count)
+        view = SeriesView(
             id=series.id,
             creator_id=series.creator_id,
             name=series.name,
@@ -588,10 +714,7 @@ class StudioQueryService:
             available_topic_count=available,
             latest_run_status=latest_status,
         )
-
-    @staticmethod
-    def _topic_view(topic: Topic, runs: list[ContentRun]) -> TopicView:
-        return topic_view(topic, runs)
+        return SeriesPreviewView(**view.model_dump(), preview_url=preview_url) if preview_url else view
 
     @staticmethod
     def _latest_run_ids(session, topic_id=None):

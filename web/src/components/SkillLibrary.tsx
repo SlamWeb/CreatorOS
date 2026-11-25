@@ -13,7 +13,7 @@ const creatorPath = (id: string) => `/api/creators/${encodeURIComponent(id)}/ski
 export function CreatorSkillLibrary({ creatorId, onInspect }: { creatorId: string; onInspect: (skill: ProducerSkillItem) => void }) {
   const client = useQueryClient();
   const key = ["creator-skills", creatorId];
-  const library = useQuery({ queryKey: key, queryFn: () => request<SkillLibraryView>(creatorPath(creatorId)), retry: false });
+  const library = useQuery({ queryKey: key, queryFn: ({ signal }) => request<SkillLibraryView>(creatorPath(creatorId), { signal }), retry: false });
   const catalog = useQuery({ queryKey: ["producer-skills"], queryFn: studioApi.producerSkills, retry: false });
   const [selected, setSelected] = useState("");
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
@@ -22,7 +22,10 @@ export function CreatorSkillLibrary({ creatorId, onInspect }: { creatorId: strin
       method: input.remove ? "DELETE" : "POST", ...(!input.remove ? { body: JSON.stringify({ skill_id: input.id, request_id: requestId }) } : {}),
     }),
     onSuccess: result => { client.setQueryData(key, result); setSelected(""); setRequestId(crypto.randomUUID()); },
-    onSettled: () => client.invalidateQueries({ queryKey: key }),
+    onSettled: () => Promise.all([
+      client.invalidateQueries({ queryKey: key }),
+      client.invalidateQueries({ queryKey: ["series-skill-summary"], predicate: query => query.queryKey[2] === creatorId }),
+    ]),
   });
   const choices = (catalog.data?.items ?? []).filter(skill => skill.version_status !== "candidate" && !library.data?.items.some(item => (item.family_id ?? item.id) === (skill.family_id ?? skill.id)));
   return <section className="skill-library" aria-label="账号 Skill 库"><header><h2>账号 Skill 库</h2><p>从已安装的 Skill 中添加，供这个账号的栏目使用。</p></header>
@@ -40,13 +43,17 @@ export function CreatorSkillLibrary({ creatorId, onInspect }: { creatorId: strin
 type PoolDraft = { version: number; ids: string[]; defaults: SkillLibraryView["defaults"] };
 export function SeriesSkillPool({ seriesId, creatorId }: { seriesId: string; creatorId: string }) {
   const client = useQueryClient();
-  const key = ["series-skills", seriesId];
+  const key = ["series-skills", seriesId, creatorId];
   const path = `/api/series/${encodeURIComponent(seriesId)}/skills`;
-  const pool = useQuery({ queryKey: key, queryFn: () => request<SkillLibraryView>(path), retry: false });
-  const library = useQuery({ queryKey: ["creator-skills", creatorId], queryFn: () => request<SkillLibraryView>(creatorPath(creatorId)), retry: false });
+  const pool = useQuery({ queryKey: key, queryFn: ({ signal }) => request<SkillLibraryView>(path, { signal }), retry: false });
+  const library = useQuery({ queryKey: ["creator-skills", creatorId], queryFn: ({ signal }) => request<SkillLibraryView>(creatorPath(creatorId), { signal }), retry: false });
   const [draft, setDraft] = useState<PoolDraft | null>(null);
   const save = useMutation({ retry: false, mutationFn: (input: PoolDraft) => request<SkillLibraryView>(path, { method: "PUT", body: JSON.stringify({ expected_version: input.version, skill_ids: input.ids, defaults: input.defaults }) }),
-    onSuccess: result => { client.setQueryData(key, result); setDraft(null); }, onSettled: () => client.invalidateQueries({ queryKey: key }),
+    onSuccess: result => { client.setQueryData(key, result); setDraft(null); },
+    onSettled: () => Promise.all([
+      client.invalidateQueries({ queryKey: ["series-skills", seriesId] }),
+      client.invalidateQueries({ queryKey: ["series-skill-summary", seriesId, creatorId] }),
+    ]),
   });
   if (pool.isPending || library.isPending) return <p role="status">正在读取栏目常用 Skill…</p>;
   if (pool.isError || library.isError) return <p className="form-error" role="alert">{pool.error?.message ?? library.error?.message}<button className="text-link" type="button" onClick={() => { void pool.refetch(); void library.refetch(); }}>重新读取 Skill</button></p>;

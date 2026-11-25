@@ -25,7 +25,7 @@ function loadDraft(key: string): DraftState {
 }
 
 export function ProductionTasksPanel({ topicId, series, startExpanded = false, disabled = false }: {
-  topicId: string; series: SeriesView; skills: ProducerSkillItem[]; startExpanded?: boolean; disabled?: boolean;
+  topicId: string; series: SeriesView; startExpanded?: boolean; disabled?: boolean;
 }) {
   const client = useQueryClient();
   const location = useLocation();
@@ -37,7 +37,9 @@ export function ProductionTasksPanel({ topicId, series, startExpanded = false, d
   const [storageFailed, setStorageFailed] = useState(false);
   const [stopping, setStopping] = useState<string[]>([]);
   const submitting = useRef(false);
-  const seriesLibrary = useQuery({ queryKey: ["series-skills", series.id], queryFn: () => request<SkillLibraryView>(`/api/series/${encodeURIComponent(series.id)}/skills`), enabled: expanded && !!series.creator_id, retry: false });
+  const seriesLibrary = useQuery({ queryKey: ["series-skills", series.id, series.creator_id],
+    queryFn: ({ signal }) => request<SkillLibraryView>(`/api/series/${encodeURIComponent(series.id)}/skills`, { signal }),
+    enabled: expanded && !!series.creator_id, retry: false });
   const choices = seriesLibrary.data?.available_versions ?? seriesLibrary.data?.items ?? [];
   useEffect(() => { if (startExpanded) setExpanded(true); }, [startExpanded]);
   useEffect(() => {

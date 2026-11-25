@@ -70,6 +70,24 @@ class SkillLibraryTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/creators/a/skills", json=body).status_code, 409)
         self.assertEqual(self.client.delete(f"/api/creators/a/skills/{self.video['id']}?expected_version=0").status_code, 409)
 
+    def test_series_summary_keeps_exact_bindings_without_preloading_versions(self):
+        self.library.add("a", self.video["id"], "video-summary")
+        defaults = {"image": [{"skill_id": "knowledge-to-carousel", "role": "primary"}], "video": []}
+        saved = self.client.put("/api/series/a/skills", json={
+            "expected_version": 0, "skill_ids": ["knowledge-to-carousel", self.video["id"]], "defaults": defaults,
+        })
+        self.assertEqual(saved.status_code, 200, saved.text)
+
+        response = self.client.get("/api/series/a/skills?summary=true")
+        self.assertEqual(response.status_code, 200, response.text)
+        summary = response.json()
+        self.assertEqual(summary["defaults"], defaults)
+        self.assertEqual(summary["available_versions"], [])
+        self.assertEqual([(item["id"], item["outputs"]) for item in summary["items"]],
+                         [("knowledge-to-carousel", ["image"]), (self.video["id"], ["video"])])
+        self.assertNotIn("digest", summary["items"][1])
+        self.assertIn("digest", saved.json()["items"][1])
+
     def test_candidates_require_accessible_family_and_pool_requires_account_library(self):
         candidate = self.catalog.create_skill_candidate(self.video["id"], self.video["digest"], "candidate-one")
         self.assertEqual(self.client.post("/api/creators/b/skills", json={

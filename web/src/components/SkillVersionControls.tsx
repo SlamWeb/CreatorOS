@@ -59,6 +59,8 @@ export function SkillVersionControls({ skill, digest, history, seriesId, disable
       queryClient.invalidateQueries({ queryKey: ["producer-skill-files", skill.id] }),
       queryClient.invalidateQueries({ queryKey: ["producer-skill-file", skill.id] }),
       queryClient.invalidateQueries({ queryKey: ["producer-skills"] }),
+      queryClient.invalidateQueries({ queryKey: ["series-skills"] }),
+      queryClient.invalidateQueries({ queryKey: ["series-skill-summary"] }),
       queryClient.invalidateQueries({ queryKey: ["series"] }),
       queryClient.invalidateQueries({ queryKey: ["series-all"] }),
       queryClient.invalidateQueries({ queryKey: ["overview"] })]);

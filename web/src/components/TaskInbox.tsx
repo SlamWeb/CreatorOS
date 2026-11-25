@@ -16,9 +16,11 @@ type Controls = { items: WorkInboxItem[]; isUnseen: (item: InboxVersion) => bool
   hasUnseen: (kind: "skill" | "series", id: string) => boolean;
   markSeen: (item: InboxVersion) => void; markObjectSeen: (kind: "skill" | "series", id: string) => void;
   refresh: () => void; open: boolean; setOpen: (value: boolean) => void; unread: number; skillUnread: boolean;
+  workspaceContentReady: () => void;
   seriesUnread: boolean; data?: WorkInboxData; error: string; loading: boolean; storageFailed: boolean };
 const InboxContext = createContext<Controls | null>(null);
 const seenKey = "creatoros:work-inbox:seen:v1";
+const refreshInterval = 10_000;
 const labels: Record<string, string> = { queued: "排队中", researching: "调研中", running: "进行中", producing: "制作中",
   validating: "检查中", ready: "待查看", awaiting_approval: "待验收", failed: "失败", interrupted: "已中断",
   stale: "需重新检查", saved: "已保存", applied: "已保存", approved: "已验收", cancelled: "已取消", completed: "已完成", created: "新栏目" };
@@ -38,12 +40,22 @@ function readSeen(): InboxSeenState | null {
 export function WorkInboxProvider({ children }: { children: ReactNode }) {
   const [seen, setSeen] = useState(readSeen);
   const [open, setOpen] = useState(false);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
   const [visible, setVisible] = useState(() => document.visibilityState !== "hidden");
   const [storageFailed, setStorageFailed] = useState(false);
   const location = useLocation();
+  const workspace = location.pathname === "/" || location.pathname === "/workspace" || location.pathname.startsWith("/series/");
+  const workspaceContentReady = useCallback(() => setWorkspaceReady(true), []);
+  const canRead = visible && (!workspace || workspaceReady || open);
   const query = useQuery({ queryKey: ["work-inbox"], queryFn: ({ signal }) => request<WorkInboxData>("/api/work-inbox?limit=50", { signal }),
-    enabled: visible, retry: false, staleTime: 10_000, refetchInterval: open && visible ? 10_000 : false,
+    enabled: canRead, retry: false, staleTime: refreshInterval, refetchInterval: open && visible ? refreshInterval : false,
     refetchIntervalInBackground: false, refetchOnWindowFocus: true });
+  useEffect(() => {
+    if (!workspace || workspaceReady || !visible) return;
+    // Account-only, empty and failed workspace views may never mount the library.
+    const timer = window.setTimeout(workspaceContentReady, 2_000);
+    return () => window.clearTimeout(timer);
+  }, [workspace, workspaceReady, visible, workspaceContentReady]);
   useEffect(() => {
     const update = () => setVisible(document.visibilityState !== "hidden");
     document.addEventListener("visibilitychange", update);
@@ -60,8 +72,11 @@ export function WorkInboxProvider({ children }: { children: ReactNode }) {
     window.addEventListener("storage", update);
     return () => window.removeEventListener("storage", update);
   }, []);
-  const refresh = useCallback(() => { void query.refetch(); }, [query.refetch]);
-  useEffect(() => { if (visible) refresh(); setOpen(false); }, [location.pathname, location.search]);
+  const refresh = useCallback(() => { void query.refetch({ cancelRefetch: false }); }, [query.refetch]);
+  useEffect(() => {
+    if (canRead && Date.now() - query.dataUpdatedAt >= refreshInterval) refresh();
+  }, [location.pathname]);
+  useEffect(() => { setOpen(false); }, [location.pathname, location.search]);
   const items = query.data?.items ?? [];
   const objects = query.data?.objects ?? [];
   const isUnseen = useCallback((item: InboxVersion) => isInboxUnseen(seen, item), [seen]);
@@ -75,12 +90,12 @@ export function WorkInboxProvider({ children }: { children: ReactNode }) {
   const hasUnseen = useCallback((kind: "skill" | "series", id: string) => related(kind, id).some(isUnseen), [related, isUnseen]);
   const unread = items.filter(isUnseen).length + objects.filter(isUnseen).filter(object =>
     !items.some(item => isUnseen(item) && (object.kind === "series" ? item.series_id === object.id : item.skill_ids.includes(object.id)))).length;
-  const value = useMemo(() => ({ items, data: query.data, isUnseen, hasUnseen, markSeen, markObjectSeen, refresh, open, setOpen,
+  const value = useMemo(() => ({ items, data: query.data, isUnseen, hasUnseen, markSeen, markObjectSeen, refresh, open, setOpen, workspaceContentReady,
     unread, skillUnread: items.some(item => ["extraction", "calibration"].includes(item.kind) && isUnseen(item))
       || objects.some(object => object.kind === "skill" && isUnseen(object)),
     seriesUnread: items.some(item => !!item.series_id && isUnseen(item)) || objects.some(object => object.kind === "series" && isUnseen(object)),
     loading: query.isFetching, error: query.error instanceof Error ? query.error.message : "", storageFailed }),
-  [items, query.data, isUnseen, hasUnseen, markSeen, markObjectSeen, refresh, open, unread, query.isFetching, query.error, storageFailed, objects]);
+  [items, query.data, isUnseen, hasUnseen, markSeen, markObjectSeen, refresh, open, unread, query.isFetching, query.error, storageFailed, objects, workspaceContentReady]);
   return <InboxContext.Provider value={value}>{children}</InboxContext.Provider>;
 }
 

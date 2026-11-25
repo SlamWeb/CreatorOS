@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
 import type { CreatorDirectoryItem, SeriesView } from "../../api/types";
-import { useAgentChat } from "../agent";
+import { useAgentChat } from "../agent/chatHostContext";
 import { useWorkInbox } from "../../components/TaskInbox";
 import { removeDeletedAccountParams, removeDeletedSeriesParams, resolveWorkspaceSelection, selectAccountParams, selectSeriesParams } from "./navigation";
 
@@ -32,11 +32,11 @@ export function useWorkspaceNavigation(accountData?: CreatorDirectoryItem[], ser
     const id = params.get("series");
     if (!id) { visitedSeries.current = null; return; }
     const selected = seriesData?.find(item => item.id === id);
-    if (!selected || !inbox.data || (params.get("creator") && params.get("creator") !== selected.creator_id)
+    if (!accountVerified || !selected || !inbox.data || (params.get("creator") && params.get("creator") !== selected.creator_id)
         || visitedSeries.current === id) return;
     visitedSeries.current = id;
     inbox.markObjectSeen("series", id);
-  }, [params, seriesData, inbox.data]);
+  }, [params, seriesData, inbox.data, accountVerified]);
   useLayoutEffect(() => {
     if (!accountData || !seriesData || !accountVerified) { chat.clearDefault(routePath); return; }
     const { account, scopedCreatorId } = resolveWorkspaceSelection(params, accountData, seriesData);
